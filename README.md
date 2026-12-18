@@ -2,7 +2,7 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/weft/blob/main/paper/WEFT.pdf)
 
-**v0.5.0** · Unified zero-tuning, flagship-scale *de novo* and reference-guided isoform transcriptome assembler.
+**v0.5.1** · Unified zero-tuning, flagship-scale *de novo* and reference-guided isoform transcriptome assembler.
 
 https://github.com/user-attachments/assets/e8701945-349e-4106-9721-095df32704f9
 

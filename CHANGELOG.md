@@ -2,6 +2,14 @@
 
 All notable changes to WEFT. Numbers come from the README and release notes of each version.
 
+## v0.5.1 — 2026-12-18
+
+- Clipped chimeric read fragments to post-validation `[comp_min, comp_max)` bounds (#2, @birnayt).
+- Preserved paired-end mates when one mate splits across rejected splice gaps (#6, @birnayt).
+- Fixed mate-unmapped R2 strand inversion across Pass 1 binning, auto-calibration, and Pass 2 (#5, @birnayt).
+- Fixed de novo paired-end gap-bridge mate orientation for RF and unstranded libraries (#4, @birnayt).
+- Fixed cross-cell bridge abundance conservation, endpoint retention, bridge-skipping MEU exclusion, and deterministic tie-breaking (#3, @birnayt).
+
 ## v0.5.0 — 2026-12-17
 
 - **Partition-of-unity fragment-length kernel and multi-channel hybrid separation:** a per-channel 16-bin empirical fragment-length kernel and channel-separated long-read flows. Human chr22 hybrid 75.98 → 84.81 (StringTie: 63.89); chr22 ONT 84.55 → 85.80 at 100.0% base precision; SIRV ONT 56.37 → 61.24 (locus sensitivity 83.3% → 94.4%); SIRV hybrid 58.33 → 59.98.
