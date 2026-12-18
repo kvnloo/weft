@@ -77,14 +77,24 @@ def refine_unphased_bridges_cross_cell(
 
         pre_counts = np.zeros((S, D_pre), dtype=float)
         suf_counts = np.zeros((S, D_suf), dtype=float)
+
+        def _skips_b(sub: Tuple[int, ...]) -> bool:
+            # SegmentDAG node IDs are topologically ordered 5' -> 3', so any MEU containing
+            # nodes both upstream (< b) and downstream (> b) without b skips bridge node b.
+            has_lt = any(x < b for x in sub)
+            has_gt = any(x > b for x in sub)
+            return has_lt and has_gt and (b not in sub)
+
         for m in meus:
+            if _skips_b(m.path) or (m.mate_path is not None and _skips_b(m.mate_path)):
+                continue
             ci = cell_to_idx[m.cell_id]
             ms = set(m.path) | (set(m.mate_path) if m.mate_path else set())
             # Assign weight only to uniquely compatible prefixes / suffixes
-            compat_p = [j for j, p in enumerate(pres) if all(x in p for x in m.path if x <= b) and any(x in pre_nodes_all[j] for x in ms)]
+            compat_p = [j for j, p in enumerate(pres) if all(x in p for x in ms if x <= b) and any(x in pre_nodes_all[j] for x in ms)]
             if len(compat_p) == 1:
                 pre_counts[ci, compat_p[0]] += m.weight
-            compat_s = [j for j, s in enumerate(sufs) if all(x in s for x in m.path if x >= b) and any(x in suf_nodes_all[j] for x in ms)]
+            compat_s = [j for j, s in enumerate(sufs) if all(x in s for x in ms if x >= b) and any(x in suf_nodes_all[j] for x in ms)]
             if len(compat_s) == 1:
                 suf_counts[ci, compat_s[0]] += m.weight
 
@@ -142,11 +152,18 @@ def refine_unphased_bridges_cross_cell(
 
         # Emit all active (pre_i, suf_j) combinations with non-trivial transition weight M_hat[i, j] >= 0.10
         # (supports 2, 3, 4+ isoforms across a 2x2 or D_pre x D_suf bridge cleanly!)
+        kept_p, kept_a = [], []
+        bridge_abund = 0.0
+        for p, a in zip(new_paths, new_abund):
+            idx_b = p.index(b) if b in p else -1
+            if 0 < idx_b < len(p) - 1:
+                bridge_abund += a
+            else:
+                kept_p.append(p)
+                kept_a.append(a)
         tot_pre = pre_counts.sum(axis=0)
-        tot_loc = float(sum(new_abund))
-        tot_pre_sum = max(float(tot_pre.sum()), 1.0)
         matched_paths: List[Tuple[int, ...]] = []
-        matched_abund: List[float] = []
+        raw_weights: List[float] = []
         for i in range(D_pre):
             active_js = [j for j in range(D_suf) if M_hat[i, j] >= 0.10]
             if not active_js:
@@ -154,14 +171,11 @@ def refine_unphased_bridges_cross_cell(
             sub_sum = sum(M_hat[i, j] for j in active_js)
             for j in active_js:
                 matched_paths.append(pres[i] + sufs[j][1:])
-                matched_abund.append(tot_loc * (tot_pre[i] / tot_pre_sum) * (M_hat[i, j] / max(sub_sum, 1e-12)))
+                raw_weights.append(float(tot_pre[i]) * (M_hat[i, j] / max(sub_sum, 1e-12)))
 
-        if matched_paths:
-            kept_p, kept_a = [], []
-            for p, a in zip(new_paths, new_abund):
-                if b not in p:
-                    kept_p.append(p)
-                    kept_a.append(a)
+        raw_sum = float(sum(raw_weights))
+        if matched_paths and bridge_abund > 0.0 and raw_sum > 0.0:
+            matched_abund = [bridge_abund * (w / raw_sum) for w in raw_weights]
             new_paths = kept_p + matched_paths
             new_abund = kept_a + matched_abund
             any_phased = True

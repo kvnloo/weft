@@ -1818,3 +1818,139 @@ def test_denovo_rf_and_unstranded_pe_gap_bridge_orientation():
             assert res_nb.n_transcripts == 2, (
                 f"Unbridged transcripts falsely fused in {nb_mode} mode: n_tx={res_nb.n_transcripts}"
             )
+
+
+def test_cross_cell_phasing_conserves_abundance_retains_bridge_endpoints_and_excludes_skipping_meus():
+    """Cross-cell phasing must conserve total locus abundance when non-bridge or bridge-endpoint isoforms
+    co-exist, retain isoforms starting/ending at the bridge node, and exclude bridge-skipping MEUs from
+    bridge contingency counts (across both Python cross_cell.py and native C++ BAM phasing)."""
+    from weft.core import LocusSolution
+
+    # 1. Python solve_locus + cross_cell.py: abundance conservation with high-abundance skipping isoform (0, 6)
+    edges = [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (3, 5), (4, 6), (5, 6), (0, 6)]
+    dag = _dag(7, [250, 200, 200, 1500, 200, 200, 250], edges, {0, 3}, {3, 6}, eps_hat=0.005)
+    meus = []
+    for cid, f1 in enumerate(np.linspace(0.05, 0.95, 20)):
+        n1 = int(round(60 * f1))
+        n2 = 60 - n1
+        meus += [MEU(path=(0, 1, 3), cell_id=cid + 1), MEU(path=(3, 4, 6), cell_id=cid + 1)] * n1
+        meus += [MEU(path=(0, 2, 3), cell_id=cid + 1), MEU(path=(3, 5, 6), cell_id=cid + 1)] * n2
+        meus += [MEU(path=(0, 6), cell_id=cid + 1)] * 500
+    for be in ("cpp", "python"):
+        sol_base = solve_locus(dag, meus, backend=be, enable_cross_cell=False)
+        sol_cc = solve_locus(dag, meus, backend=be, enable_cross_cell=True)
+        assert sol_cc.cross_cell_phased
+        assert sol_cc.unphased_bridges == []
+        assert set(sol_cc.paths) == {(0, 6), (0, 1, 3, 4, 6), (0, 2, 3, 5, 6)}
+        assert np.isclose(sum(sol_cc.abundances), sum(sol_base.abundances), rtol=1e-6), (
+            f"backend={be}: abundance not conserved ({sum(sol_cc.abundances)} vs {sum(sol_base.abundances)})"
+        )
+
+    # 2. Bridge-endpoint isoforms starting or ending at bridge node 3 must NOT be deleted by refine_unphased_bridges_cross_cell
+    sol_ep = LocusSolution(
+        paths=[(0, 1, 3, 5, 6), (0, 2, 3, 4, 6), (3, 4, 6), (0, 1, 3)],
+        abundances=[300.0, 300.0, 400.0, 250.0],
+        unphased_bridges=[3],
+    )
+    sol_ep_cc = refine_unphased_bridges_cross_cell(dag, meus, sol_ep)
+    assert sol_ep_cc.cross_cell_phased
+    assert (3, 4, 6) in sol_ep_cc.paths and (0, 1, 3) in sol_ep_cc.paths
+    assert set(sol_ep_cc.paths) == {(0, 1, 3, 4, 6), (0, 2, 3, 5, 6), (3, 4, 6), (0, 1, 3)}
+    assert np.isclose(sum(sol_ep_cc.abundances), sum(sol_ep.abundances), rtol=1e-6)
+    ab_ep = dict(zip(sol_ep_cc.paths, sol_ep_cc.abundances))
+    assert np.isclose(ab_ep[(3, 4, 6)], 400.0) and np.isclose(ab_ep[(0, 1, 3)], 250.0)
+
+    # 3. Native C++ 10x BAM: skipping isoform (300..2600) must neither block phasing nor inflate bridge abundance
+    #    AND symmetric null (permuted CBs) must still abstain!
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 6000)
+        for d, a_p in [(300, 1000), (700, 1000), (1800, 2100), (1800, 2600)]:
+            seq[d:d + 2] = list("GT")
+            seq[a_p - 2:a_p] = list("AG")
+        fa = os.path.join(td, "sc_skip.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 6000}]}
+        bases = "ACGT"
+        rng = np.random.default_rng(77)
+
+        def build_sc_bam(path, permute_cb=False, drop_cb=False):
+            u = path + ".u.bam"
+            cbs_u, cbs_d = [], []
+            for ci in range(20):
+                cb = f"CELL{ci:04d}ACGTACGT"
+                cbs_u.extend([cb] * 25)
+                cbs_d.extend([cb] * 25)
+            if permute_cb:
+                cbs_d = list(rng.permutation(cbs_d))
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                rid = 0
+                idx_pair = 0
+                for ci in range(20):
+                    cb = f"CELL{ci:04d}ACGTACGT"
+                    is_a = (ci < 10)
+                    for _ in range(25):
+                        a = pysam.AlignedSegment()
+                        a.query_name = f"u{rid}"; a.query_sequence = "A" * 160; a.flag = 0; a.reference_id = 0; a.mapping_quality = 60
+                        a.reference_start = 220 if is_a else 620
+                        a.cigar = [(0, 80), (3, 700 if is_a else 300), (0, 80)]
+                        a.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                        a.set_tag("XS", "+"); a.set_tag("NM", 0)
+                        if not drop_cb:
+                            a.set_tag("CB", cbs_u[idx_pair])
+                        a.set_tag("UB", "".join(bases[(rid >> (2 * d2)) & 3] for d2 in range(12)))
+                        out.write(a); rid += 1
+
+                        b = pysam.AlignedSegment()
+                        b.query_name = f"d{rid}"; b.query_sequence = "A" * 160; b.flag = 0; b.reference_id = 0; b.mapping_quality = 60
+                        b.reference_start = 1720
+                        b.cigar = [(0, 80), (3, 300 if is_a else 800), (0, 80)]
+                        b.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                        b.set_tag("XS", "+"); b.set_tag("NM", 0)
+                        if not drop_cb:
+                            b.set_tag("CB", cbs_d[idx_pair])
+                        b.set_tag("UB", "".join(bases[(rid >> (2 * d2)) & 3] for d2 in range(12)))
+                        out.write(b); rid += 1
+                        idx_pair += 1
+                    for _ in range(100):
+                        sk = pysam.AlignedSegment()
+                        sk.query_name = f"sk{rid}"; sk.query_sequence = "A" * 160; sk.flag = 0; sk.reference_id = 0; sk.mapping_quality = 60
+                        sk.reference_start = 220
+                        sk.cigar = [(0, 80), (3, 2300), (0, 80)]
+                        sk.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                        sk.set_tag("XS", "+"); sk.set_tag("NM", 0)
+                        if not drop_cb:
+                            sk.set_tag("CB", cb)
+                        sk.set_tag("UB", "".join(bases[(rid >> (2 * d2)) & 3] for d2 in range(12)))
+                        out.write(sk); rid += 1
+                    for off_e2 in range(1040, 1660, 60):
+                        m = pysam.AlignedSegment()
+                        m.query_name = f"m{rid}"; m.query_sequence = "A" * 120; m.flag = 0; m.reference_id = 0; m.mapping_quality = 60
+                        m.reference_start = off_e2; m.cigar = [(0, 120)]
+                        m.query_qualities = pysam.qualitystring_to_array("I" * 120)
+                        m.set_tag("XS", "+"); m.set_tag("NM", 0)
+                        if not drop_cb:
+                            m.set_tag("CB", cb)
+                        m.set_tag("UB", "".join(bases[(rid >> (2 * d2)) & 3] for d2 in range(12)))
+                        out.write(m); rid += 1
+            pysam.sort("-o", path, u)
+            os.remove(u)
+
+        bam_cc = os.path.join(td, "cc.bam")
+        bam_nocb = os.path.join(td, "nocb.bam")
+        bam_perm = os.path.join(td, "perm.bam")
+        build_sc_bam(bam_cc, permute_cb=False, drop_cb=False)
+        build_sc_bam(bam_nocb, permute_cb=False, drop_cb=True)
+        build_sc_bam(bam_perm, permute_cb=True, drop_cb=False)
+
+        tx_cc = assemble_reference(bam_cc, os.path.join(td, "cc.gtf"), ref_fasta=fa, use_umi=True, threads=2)
+        tx_nocb = assemble_reference(bam_nocb, os.path.join(td, "nocb.gtf"), ref_fasta=fa, use_umi=True, threads=2)
+        tx_perm = assemble_reference(bam_perm, os.path.join(td, "perm.gtf"), ref_fasta=fa, use_umi=True, threads=2)
+
+        assert any(t.cross_cell_phased for t in tx_cc), "C++ cross-cell phasing failed when skipping isoform co-existed!"
+        chains_cc = {tuple((t.exons[i][1], t.exons[i + 1][0]) for i in range(len(t.exons) - 1)) for t in tx_cc}
+        assert chains_cc == {((300, 1001), (1800, 2101)), ((700, 1001), (1800, 2601)), ((300, 2601),)}
+        assert np.isclose(sum(t.abundance for t in tx_cc), sum(t.abundance for t in tx_nocb), rtol=0.02), (
+            f"C++ BAM abundance not conserved: {sum(t.abundance for t in tx_cc)} vs {sum(t.abundance for t in tx_nocb)}"
+        )
+        assert not any(t.cross_cell_phased for t in tx_perm), "Permuted CB null falsely phased!"

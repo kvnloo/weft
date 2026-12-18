@@ -1546,14 +1546,17 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
 
     // Native C++20 Joint Poisson-Multinomial EM + count-space permutation bridge phasing (zero R^2 attenuation!)
     if (!sol.unphased_bridges.empty() && sol.paths.size() >= 2) {
-        std::unordered_map<uint32_t, int> cell_to_idx;
+        std::map<uint32_t, int> cell_to_idx;
         for (const auto& m : meus) {
-            if (m.cell_id != 0 && !cell_to_idx.count(m.cell_id)) {
-                int cid = static_cast<int>(cell_to_idx.size());
-                cell_to_idx[m.cell_id] = cid;
-            }
+            if (m.cell_id != 0) cell_to_idx[m.cell_id] = 0;
         }
-        int n_cells = static_cast<int>(cell_to_idx.size());
+        std::vector<uint32_t> idx_to_cid;
+        idx_to_cid.reserve(cell_to_idx.size());
+        int n_cells = 0;
+        for (auto& kv : cell_to_idx) {
+            kv.second = n_cells++;
+            idx_to_cid.push_back(kv.first);
+        }
         if (n_cells >= 5) {
             int n_br = static_cast<int>(sol.unphased_bridges.size());
             double alpha_bonf = dag.alpha_fwer / std::max(n_br, 1);
@@ -1580,9 +1583,21 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
 
                 std::vector<std::vector<double>> pre_c(n_cells, std::vector<double>(Dp, 0.0));
                 std::vector<std::vector<double>> suf_c(n_cells, std::vector<double>(Ds, 0.0));
+                // SegmentDAG node IDs are topologically ordered 5' -> 3', so any MEU spanning
+                // nodes both upstream (< b) and downstream (> b) without b skips bridge node b.
+                auto skips_bridge = [&](const std::vector<int>& v) -> bool {
+                    bool has_lt = false, has_gt = false, has_b = false;
+                    for (int x : v) {
+                        if (x < b) has_lt = true;
+                        else if (x > b) has_gt = true;
+                        else has_b = true;
+                    }
+                    return has_lt && has_gt && !has_b;
+                };
                 for (const auto& m : meus) {
                     auto cit = cell_to_idx.find(m.cell_id);
                     if (cit == cell_to_idx.end()) continue;
+                    if (skips_bridge(m.path) || skips_bridge(m.mate_path)) continue;
                     int ci = cit->second;
                     auto scan_side = [&](bool is_pre) {
                         int D = is_pre ? Dp : Ds;
@@ -1654,13 +1669,23 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                     for (int j = 0; j < Dp; ++j) Xc[i][j] = (X[i][j] / np_c[i]) - p_mean_c[j];
                     for (int k = 0; k < Ds; ++k) Yc[i][k] = (Y[i][k] / ns_c[i]) - q_mean_c[k];
                 }
-                // Group cells into contiguous matched-depth strata so Y_i rows are exchangeable within each stratum
+                // Group cells into contiguous matched-depth strata so Y_i rows are exchangeable within each stratum.
+                // Tie-break equal-depth cells with a bijective hash of cell_id so sequentially interned BAM cell IDs
+                // (ordered by first-seen 5' exon coordinate) are not grouped by upstream isoform into separate strata.
                 std::vector<int> depth_ord(nv);
                 std::iota(depth_ord.begin(), depth_ord.end(), 0);
+                auto mix_cid = [&](int idx) -> uint64_t {
+                    uint64_t z = static_cast<uint64_t>(idx_to_cid[vcells[idx]]) + 0x9e3779b97f4a7c15ULL;
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                    return z ^ (z >> 31);
+                };
                 std::sort(depth_ord.begin(), depth_ord.end(), [&](int a, int c) {
                     double da = np_c[a] + ns_c[a], dc = np_c[c] + ns_c[c];
                     if (da != dc) return da < dc;
-                    return std::min(np_c[a], ns_c[a]) < std::min(np_c[c], ns_c[c]);
+                    double ma = std::min(np_c[a], ns_c[a]), mc = std::min(np_c[c], ns_c[c]);
+                    if (ma != mc) return ma < mc;
+                    return mix_cid(a) < mix_cid(c);
                 });
                 int strata_sz = (nv < 8) ? nv : std::min(16, std::max(4, nv / 8));
                 std::vector<std::pair<int, int>> strata;
@@ -1810,20 +1835,23 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
 
                 (void)ll_best;
 
-                double tot_loc = 0.0;
-                for (double a : cur_abund) tot_loc += a;
-                std::vector<double> tot_pre(Dp, 0.0);
-                double tot_pre_sum = 0.0;
-                for (int i = 0; i < nv; ++i) for (int j = 0; j < Dp; ++j) { tot_pre[j] += X[i][j]; tot_pre_sum += X[i][j]; }
-                tot_pre_sum = std::max(tot_pre_sum, 1.0);
+                double bridge_abund = 0.0;
                 std::vector<std::vector<int>> next_paths;
                 std::vector<double> next_abund;
                 for (size_t i = 0; i < cur_paths.size(); ++i) {
-                    if (find_node_idx(cur_paths[i], b) < 0) {
+                    int bidx = find_node_idx(cur_paths[i], b);
+                    if (bidx > 0 && bidx + 1 < static_cast<int>(cur_paths[i].size())) {
+                        bridge_abund += cur_abund[i];
+                    } else {
                         next_paths.push_back(cur_paths[i]);
                         next_abund.push_back(cur_abund[i]);
                     }
                 }
+                std::vector<double> tot_pre(Dp, 0.0);
+                for (int i = 0; i < nv; ++i) for (int j = 0; j < Dp; ++j) tot_pre[j] += X[i][j];
+                std::vector<std::vector<int>> matched_paths;
+                std::vector<double> raw_weights;
+                double raw_sum = 0.0;
                 for (int i = 0; i < Dp; ++i) {
                     std::vector<int> active_js;
                     for (int j = 0; j < Ds; ++j) if (M_best[i][j] >= 0.10) active_js.push_back(j);
@@ -1837,13 +1865,23 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                         std::vector<int> comb = pres[i];
                         comb.push_back(b);
                         comb.insert(comb.end(), sufs[j].begin(), sufs[j].end());
-                        next_paths.push_back(std::move(comb));
-                        next_abund.push_back(tot_loc * (tot_pre[i] / tot_pre_sum) * (M_best[i][j] / std::max(sub_s, 1e-12)));
+                        double w_ij = tot_pre[i] * (M_best[i][j] / std::max(sub_s, 1e-12));
+                        matched_paths.push_back(std::move(comb));
+                        raw_weights.push_back(w_ij);
+                        raw_sum += w_ij;
                     }
                 }
-                cur_paths = std::move(next_paths);
-                cur_abund = std::move(next_abund);
-                any_phased = true;
+                if (!matched_paths.empty() && bridge_abund > 0.0 && raw_sum > 0.0) {
+                    for (size_t k = 0; k < matched_paths.size(); ++k) {
+                        next_paths.push_back(std::move(matched_paths[k]));
+                        next_abund.push_back(bridge_abund * (raw_weights[k] / raw_sum));
+                    }
+                    cur_paths = std::move(next_paths);
+                    cur_abund = std::move(next_abund);
+                    any_phased = true;
+                } else {
+                    still_unphased.push_back(b);
+                }
             }
             if (any_phased) {
                 sol.paths = std::move(cur_paths);
