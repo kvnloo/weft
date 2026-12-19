@@ -2,6 +2,13 @@
 
 All notable changes to WEFT. Numbers come from the README and release notes of each version.
 
+## v0.5.2 — 2026-12-19
+
+- **Data-driven leave-one-out Kirchhoff alt-TSS/TES allowance:** replaced the fixed 0.65 flow-excess allowance with each locus's empirical upper-quartile leave-one-out residual dispersion (floored by technical CV `sqrt(max(phi, 0.05))`). Human chr22 short PE intron-chain F1 rises 51.39 → 53.16 (ahead of StringTie 3.0.3 at 51.51), Lexogen SIRV PE 28.58 → 35.15, and real 838K MinION direct RNA 37.19 → 38.79.
+- **Length-scaled symmetric long-read sharp-peak null:** replaced the asymmetric 0.05 (start) / 0.03 (end) null rates with `min(0.05, 30 / med_long_read_len_bp)` measured in Pass 1. Human chr22 ONT rises 85.80 → 87.05 and chr22 hybrid 84.21 → 85.67, with a trade-off on Lexogen SIRV ONT (61.24 → 59.46, still +10.08 ahead of IsoQuant 4.2.0).
+- **Smooth unconditional conjugate splice-motif prior:** removed the discontinuous `tot_m < 20` step (+20/+2 fallback) and `-5.5` out-of-bounds literal in favor of continuous weak pseudo-counts (+2.0 GTAG, +0.2 GCAG/ATAC) over the 256 dinucleotide-pair space.
+- 53/53 tests pass (adding short-read alt-TES + 3'-bias, long-read alt-TSS peak-null, and with/without `--ref` 3-bp NAGNAG preservation guards).
+
 ## v0.5.1 — 2026-12-18
 
 - Clipped chimeric read fragments to post-validation `[comp_min, comp_max)` bounds (#2, @birnayt).

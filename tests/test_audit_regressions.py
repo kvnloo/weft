@@ -1954,3 +1954,132 @@ def test_cross_cell_phasing_conserves_abundance_retains_bridge_endpoints_and_exc
             f"C++ BAM abundance not conserved: {sum(t.abundance for t in tx_cc)} vs {sum(t.abundance for t in tx_nocb)}"
         )
         assert not any(t.cross_cell_phased for t in tx_perm), "Permuted CB null falsely phased!"
+
+
+def test_kirchhoff_loo_residual_recovers_short_read_alt_tes_and_blocks_3p_bias():
+    """Empirical LOO Kirchhoff allowance recovers a clean short-read internal alt-TES isoform
+    (missed under the fixed 0.65 allowance) while keeping 0 false splits on steep 3'-bias."""
+    ex = [(200, 500), (800, 1100), (1400, 1700), (2000, 2300), (2600, 2900)]
+    seq = list("A" * 4000)
+    for i in range(len(ex) - 1):
+        seq[ex[i][1]:ex[i][1] + 2] = list("GT")
+        seq[ex[i + 1][0] - 2:ex[i + 1][0]] = list("AG")
+    tmap = [x for a, b in ex for x in range(a, b)]
+    tlen = len(tmap)
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 4000}]}
+
+    def write_short_read(out, qname, gc):
+        cig = []
+        rl = 1
+        for k in range(1, len(gc)):
+            if gc[k] == gc[k - 1] + 1:
+                rl += 1
+            else:
+                cig.append((0, rl))
+                cig.append((3, gc[k] - (gc[k - 1] + 1)))
+                rl = 1
+        cig.append((0, rl))
+        a = pysam.AlignedSegment()
+        a.query_name = qname
+        a.query_sequence = "A" * len(gc)
+        a.flag = 0
+        a.reference_id = 0
+        a.reference_start = gc[0]
+        a.mapping_quality = 60
+        a.cigar = cig
+        a.query_qualities = pysam.qualitystring_to_array("I" * len(gc))
+        a.set_tag("XS", "+")
+        a.set_tag("NM", 0)
+        out.write(a)
+
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "alt.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+
+        # Arm 1: short 150-bp reads from full 5-exon isoform (2000 reads) + exon-3 alt-TES (1800 reads)
+        rng1 = np.random.default_rng(7)
+        u1, b1 = os.path.join(td, "u1.bam"), os.path.join(td, "b1.bam")
+        with pysam.AlignmentFile(u1, "wb", header=hdr) as out:
+            for ri, st in enumerate(rng1.integers(0, tlen - 150, size=2000)):
+                write_short_read(out, f"f{ri}", tmap[st:st + 150])
+            for ri, st in enumerate(rng1.integers(0, 900 - 150, size=1800)):
+                write_short_read(out, f"a{ri}", tmap[st:st + 150])
+        pysam.sort("-o", b1, u1)
+        txs1 = assemble_reference(b1, os.path.join(td, "o1.gtf"), ref_fasta=fa, threads=2)
+        assert sorted(len(t.exons) for t in txs1) == [3, 5], f"Expected [3, 5], got {[len(t.exons) for t in txs1]}"
+
+        # Arm 2: steep 3'-bias (half-life 462 bp) on the exact same 5-exon gene -> strictly 1 full 5-exon isoform
+        rng2 = np.random.default_rng(1234)
+        lam = np.log(2.0) / 462.0
+        probs = np.exp(-lam * np.arange(tlen - 150)[::-1])
+        probs /= probs.sum()
+        u2, b2 = os.path.join(td, "u2.bam"), os.path.join(td, "b2.bam")
+        with pysam.AlignmentFile(u2, "wb", header=hdr) as out:
+            for ri, st in enumerate(rng2.choice(tlen - 150, size=2500, p=probs)):
+                write_short_read(out, f"b{ri}", tmap[st:st + 150])
+        pysam.sort("-o", b2, u2)
+        txs2 = assemble_reference(b2, os.path.join(td, "o2.gtf"), ref_fasta=fa, threads=2)
+        assert [len(t.exons) for t in txs2] == [5], f"Steep 3'-bias false split: {[len(t.exons) for t in txs2]}"
+
+
+def test_symmetric_length_scaled_peak_null_recovers_long_read_alt_tss():
+    """Length-scaled symmetric sharp-peak null (30 / L_lr) recovers a sharp 7.7% internal alt-TSS
+    on 1.5-kb long reads that the fixed 0.05 start null previously missed."""
+    ex = [(200, 500), (800, 1100), (1400, 1700), (2000, 2300), (2600, 2900)]
+    seq = list("A" * 4000)
+    for i in range(len(ex) - 1):
+        seq[ex[i][1]:ex[i][1] + 2] = list("GT")
+        seq[ex[i + 1][0] - 2:ex[i + 1][0]] = list("AG")
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 4000}]}
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "lr.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        u, b = os.path.join(td, "u.bam"), os.path.join(td, "b.bam")
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for j in range(120):
+                off = j % 5
+                a = pysam.AlignedSegment()
+                a.query_name = f"full_{j}"; a.query_sequence = "A" * (1500 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 200 + off; a.mapping_quality = 60
+                a.cigar = [(0, 300 - off), (3, 300), (0, 300), (3, 300), (0, 300), (3, 300), (0, 300), (3, 300), (0, 300)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (1500 - off))
+                a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            for j in range(10):
+                off = j % 3
+                a = pysam.AlignedSegment()
+                a.query_name = f"alt_{j}"; a.query_sequence = "A" * (850 - off); a.flag = 0; a.reference_id = 0
+                a.reference_start = 1450 + off; a.mapping_quality = 60
+                a.cigar = [(0, 250 - off), (3, 300), (0, 300), (3, 300), (0, 300)]
+                a.query_qualities = pysam.qualitystring_to_array("I" * (850 - off))
+                a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+        pysam.sort("-o", b, u)
+        txs = assemble_reference(b, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=2)
+        assert sorted(len(t.exons) for t in txs) == [3, 5], f"Expected [3, 5], got {[len(t.exons) for t in txs]}"
+
+
+def test_nagnag_3bp_alt_splice_preserved_with_and_without_ref():
+    """Preservation guard: 3-bp NAGNAG alt acceptors stay separated both with --ref (including 4/80 low-usage) and without --ref."""
+    with tempfile.TemporaryDirectory() as td:
+        seq = list("A" * 3000)
+        seq[300:302] = list("GT"); seq[598:600] = list("AG"); seq[601:603] = list("AG")
+        fa = os.path.join(td, "nag.fa")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        pysam.faidx(fa)
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 3000}]}
+        for minor_n, use_ref in [(4, True), (15, False)]:
+            u, b = os.path.join(td, f"u_{minor_n}_{use_ref}.bam"), os.path.join(td, f"b_{minor_n}_{use_ref}.bam")
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                for ik, (ivl, nr) in enumerate([(300, 80), (303, minor_n)]):
+                    for j in range(nr):
+                        off = j % 5
+                        a = pysam.AlignedSegment()
+                        a.query_name = f"n{ik}_{j}"; a.query_sequence = "A" * 200; a.flag = 0; a.reference_id = 0
+                        a.reference_start = 200 + off; a.mapping_quality = 60
+                        a.cigar = [(0, 100 - off), (3, ivl), (0, 100 + off)]
+                        a.query_qualities = pysam.qualitystring_to_array("I" * 200)
+                        a.set_tag("XS", "+"); a.set_tag("NM", 3); out.write(a)
+            pysam.sort("-o", b, u)
+            txs = assemble_reference(b, os.path.join(td, f"o_{minor_n}_{use_ref}.gtf"), ref_fasta=(fa if use_ref else None), threads=2)
+            assert len(txs) == 2, f"NAGNAG lost for minor={minor_n}, use_ref={use_ref}: got {len(txs)}"

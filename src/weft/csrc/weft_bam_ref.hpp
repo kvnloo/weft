@@ -539,6 +539,7 @@ struct LibraryCalibration {
     double phi_lib = 0.05;
     double med_read_len_bp = 150.0;
     double p90_read_len_bp = 150.0;
+    double med_long_read_len_bp = 0.0;
     bool has_long_reads = false;
     std::unordered_map<std::string, double> global_motif_cnts;
     double global_motif_tot = 0.0;
@@ -1292,23 +1293,37 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             if (!dag.in_edges[u].empty() && !dag.edges[u].empty() && fin[u] >= 2.0 && fout[u] >= 2.0 && dag.lengths[u] >= 20.0)
                 lrn.push_back({u, std::log(fout[u] / fin[u]) / dag.lengths[u]});
         }
-        auto loo_med = [&](int excl_u, double sign) -> double {
+        auto loo_decay_and_allow = [&](int excl_u, double sign, double& out_allow) -> double {
             std::vector<double> vals;
             vals.reserve(lrn.size());
             for (const auto& kv : lrn) {
                 if (kv.first == excl_u) continue;
                 vals.push_back(std::max(0.0, std::min(0.005, sign * kv.second)));
             }
-            if (vals.empty()) return -1.0;
+            if (vals.empty()) { out_allow = 0.0; return -1.0; }
             std::sort(vals.begin(), vals.end());
             size_t m = vals.size();
-            return (m % 2 == 1) ? vals[m / 2] : 0.5 * (vals[m / 2 - 1] + vals[m / 2]);
+            double g = (m % 2 == 1) ? vals[m / 2] : 0.5 * (vals[m / 2 - 1] + vals[m / 2]);
+            // Empirical leave-one-out upper-quartile residual excess dispersion (floored by technical CV sqrt(phi))
+            std::vector<double> res;
+            res.reserve(vals.size());
+            for (const auto& kv : lrn) {
+                if (kv.first == excl_u) continue;
+                double dev = std::max(0.0, sign * kv.second * dag.lengths[kv.first] - g * dag.lengths[kv.first]);
+                res.push_back(1.0 - std::exp(-dev));
+            }
+            std::sort(res.begin(), res.end());
+            double q_res = res[(res.size() * 3) / 4];
+            double slack = std::max(std::sqrt(std::max(phi_disp, 0.05)), q_res);
+            out_allow = std::max(0.0, 1.0 - slack);
+            return g;
         };
         for (int u = 0; u < n_nodes; ++u) {
             if (!dag.in_edges[u].empty()) {
                 double exc_s = fout[u] - fin[u];
-                double g3_u = loo_med(u, 1.0);
-                double p0_s = (g3_u >= 0.0) ? std::min(0.95, 1.0 - 0.65 * std::exp(-g3_u * dag.lengths[u])) : 1.0;
+                double allow_s = 0.0;
+                double g3_u = loo_decay_and_allow(u, 1.0, allow_s);
+                double p0_s = (g3_u >= 0.0) ? std::min(0.95, 1.0 - allow_s * std::exp(-g3_u * dag.lengths[u])) : 1.0;
                 if (exc_s > 0.0 && g3_u >= 0.0 &&
                     local_channel_mdl_branch_test(exc_s, fout[u], p0_s, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1))) {
                     out_start[u] = 1;
@@ -1316,8 +1331,9 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             }
             if (!dag.edges[u].empty()) {
                 double exc_e = fin[u] - fout[u];
-                double g5_u = loo_med(u, -1.0);
-                double p0_e = (g5_u >= 0.0) ? std::min(0.95, 1.0 - 0.65 * std::exp(-g5_u * dag.lengths[u])) : 1.0;
+                double allow_e = 0.0;
+                double g5_u = loo_decay_and_allow(u, -1.0, allow_e);
+                double p0_e = (g5_u >= 0.0) ? std::min(0.95, 1.0 - allow_e * std::exp(-g5_u * dag.lengths[u])) : 1.0;
                 if (exc_e > 0.0 && g5_u >= 0.0 &&
                     local_channel_mdl_branch_test(exc_e, fin[u], p0_e, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1))) {
                     out_end[u] = 1;
@@ -1329,15 +1345,19 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
     if (!edge_w_long.empty()) {
         run_kirchhoff_channel(edge_w_long, dag.is_start, dag.is_end);
     }
+    // Length-scaled symmetric sharp-peak null rate (30-bp peak window / median long-read length, capped at 0.05)
+    double p0_peak = (cal.med_long_read_len_bp >= 250.0)
+        ? std::min(0.05, 30.0 / cal.med_long_read_len_bp)
+        : 0.05;
     for (int u = 0; u < n_nodes; ++u) {
         if (!dag.in_edges[u].empty()) {
             bool peak_s = (start_hits[u] >= 5.0 && is_sharp(st_coords[u], dag.lengths[u]) &&
-                           local_channel_mdl_branch_test(start_hits[u], start_hits[u] + thru_in_long[u], 0.05, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
+                           local_channel_mdl_branch_test(start_hits[u], start_hits[u] + thru_in_long[u], p0_peak, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
             if (peak_s) dag.is_start[u] = 1;
         }
         if (!dag.edges[u].empty()) {
             bool peak_e = (end_hits[u] >= 5.0 && is_sharp(en_coords[u], dag.lengths[u]) &&
-                           local_channel_mdl_branch_test(end_hits[u], end_hits[u] + thru_out_long[u], 0.03, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
+                           local_channel_mdl_branch_test(end_hits[u], end_hits[u] + thru_out_long[u], p0_peak, std::max(phi_disp, 0.05), 2, std::max(n_nodes, 1)));
             if (peak_e) dag.is_end[u] = 1;
         }
     }
@@ -1522,15 +1542,12 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
     };
     auto log_motif_prior = [&](int32_t s, int32_t e) -> double {
         if (!chrom_seq) return 0.0;
-        if (!get_dinuc_motif_code(chrom_seq, s, e, strand, m_tmp)) return -5.5;
+        if (!get_dinuc_motif_code(chrom_seq, s, e, strand, m_tmp)) return std::log(0.5 / 128.0);
         double c = motif_cnts.count(m_tmp) ? motif_cnts[m_tmp] : 0.0;
-        // Library-wide empirical motif spectrum with Jeffreys +0.5 prior (+20/+2 fallback when <20 library junctions)
-        if (tot_m < 20.0) {
-            if (m_tmp == "GTAG") c += 20.0;
-            else if (m_tmp == "GCAG" || m_tmp == "ATAC") c += 2.0;
-            return std::log((c + 0.5) / (tot_m + 22.0 + 128.0));
-        }
-        return std::log((c + 0.5) / (tot_m + 128.0));
+        // Smooth unconditional conjugate motif prior over the 256 dinucleotide-pair space (no step at tot_m == 20)
+        if (m_tmp == "GTAG") c += 2.0;
+        else if (m_tmp == "GCAG" || m_tmp == "ATAC") c += 0.2;
+        return std::log((c + 0.5) / (tot_m + 2.4 + 128.0));
     };
 
     std::vector<std::pair<int32_t, int32_t>> sorted_raw;
@@ -2016,6 +2033,9 @@ static int run_ref_bam_pipeline(
         cal.med_read_len_bp = static_cast<double>(len_res[len_res.size() / 2]);
         cal.p90_read_len_bp = static_cast<double>(len_res[(len_res.size() * 9) / 10]);
         cal.has_long_reads = (cal.p90_read_len_bp >= 250.0);
+        std::vector<int32_t> lr_lens;
+        for (int32_t lv : len_res) if (lv >= 250) lr_lens.push_back(lv);
+        if (!lr_lens.empty()) cal.med_long_read_len_bp = static_cast<double>(lr_lens[lr_lens.size() / 2]);
     }
     auto make_qbins = [](std::vector<int32_t>& vals, double fallback) -> std::vector<FragLenBin> {
         if (vals.empty()) return {{fallback, 1.0}};
