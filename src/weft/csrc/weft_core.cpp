@@ -34,6 +34,8 @@
 #include <omp.h>
 #endif
 
+#include "weft_denovo_lr.hpp"
+
 namespace weft {
 
 struct FragLenBin {
@@ -1531,6 +1533,18 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     }
 
     double delta_mdl = null_mdl - cur_mdl;
+    // Exact chain-rule locus likelihood: P(y) = P(W_total | mu_bg) * P(y | W_total).
+    // Adds NB exonic enrichment over local flanking background (exact same law as unspliced loci; 0 on uniform carpets).
+    if (!active_paths.empty() && delta_mdl > 0.0 && dag.k_overlap == 0 && dag.bg_density_per_bp > 0.0) {
+        double mu_bg = std::max(dag.bg_density_per_bp * std::max(dag.locus_len_bp, 100.0), 0.5);
+        if (W_total > mu_bg * 2.0) {
+            double phi_bg = std::max(dag.phi_disp, 0.10);
+            double r_bg = 1.0 / phi_bg;
+            double llr_bg = W_total * std::log(W_total / mu_bg)
+                          - (W_total + r_bg) * std::log((W_total + r_bg) / (mu_bg + r_bg));
+            if (llr_bg > 0.0) delta_mdl += llr_bg;
+        }
+    }
     sol.delta_mdl = delta_mdl;
     sol.theta0 = theta0;
 
@@ -2016,7 +2030,7 @@ static inline std::string revcomp_str(const std::string& s) {
             case 'A': case 'a': out[i] = 'T'; break;
             case 'C': case 'c': out[i] = 'G'; break;
             case 'G': case 'g': out[i] = 'C'; break;
-            case 'T': case 't': out[i] = 'A'; break;
+            case 'T': case 't': case 'U': case 'u': out[i] = 'A'; break;
             default: out[i] = 'N'; break;
         }
     }
@@ -2254,7 +2268,18 @@ static DeNovoStats run_denovo_pipeline(
     uint64_t n_bp = 0, n_reads_total = 0;
     std::vector<size_t> len_res;
     len_res.reserve(16384);
-    uint64_t rng_res = 0x9e3779b97f4a7c15ULL;
+    // Order-invariant bottom-K content-hash sample (100% invariant to input file read shuffling!)
+    std::priority_queue<std::pair<uint64_t, std::string>> seq_kmv;
+    std::priority_queue<std::pair<uint64_t, size_t>> len_kmv;
+    auto seq_content_hash = [](const std::string& s) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
+        for (char c : s) {
+            int b = base_to_2bit(c);
+            h ^= static_cast<uint64_t>(b + 2);
+            h *= 1099511628211ULL;
+        }
+        return splitmix64(h);
+    };
 
     constexpr size_t SUB_BITS = 25;
     constexpr size_t SUB_MASK = (1ULL << SUB_BITS) - 1ULL;
@@ -2266,12 +2291,20 @@ static DeNovoStats run_denovo_pipeline(
     auto scan_pass0 = [&](const std::string& r) {
         ++n_reads_total;
         n_bp += r.size();
-        if (len_res.size() < 16384) {
-            len_res.push_back(r.size());
-        } else {
-            rng_res = rng_res * 6364136223846793005ULL + 1442695040888963407ULL;
-            uint64_t j = rng_res % n_reads_total;
-            if (j < 16384) len_res[static_cast<size_t>(j)] = r.size();
+        uint64_t ch = seq_content_hash(r);
+        if (len_kmv.size() < 16384) {
+            len_kmv.push({ch, r.size()});
+        } else if (ch < len_kmv.top().first) {
+            len_kmv.pop();
+            len_kmv.push({ch, r.size()});
+        }
+        if (!is_paired) {
+            if (seq_kmv.size() < 4096) {
+                seq_kmv.push({ch, r});
+            } else if (ch < seq_kmv.top().first) {
+                seq_kmv.pop();
+                seq_kmv.push({ch, r});
+            }
         }
         uint64_t km = 0;
         int valid = 0;
@@ -2304,7 +2337,13 @@ static DeNovoStats run_denovo_pipeline(
         for (const auto& s : c2) scan_pass0(s);
     });
     if (rc0 != 0) { stats.status = rc0; return stats; }
+    len_res.clear();
+    len_res.reserve(len_kmv.size());
+    while (!len_kmv.empty()) { len_res.push_back(len_kmv.top().second); len_kmv.pop(); }
     if (n_reads_total == 0 || len_res.empty()) return stats;
+    std::vector<std::string> seq_res;
+    seq_res.reserve(seq_kmv.size());
+    while (!seq_kmv.empty()) { seq_res.push_back(seq_kmv.top().second); seq_kmv.pop(); }
     sub_sketch.clear();
     sub_sketch.shrink_to_fit();
 
@@ -2313,19 +2352,44 @@ static DeNovoStats run_denovo_pipeline(
     double d_raw = std::max(1000.0, hll_raw.estimate());
     double g_solid = std::max(2000.0, static_cast<double>(sub_solid_distinct) * 64.0);
 
-    // Guard: refuse noisy (>5% per-base error) raw long-read de novo when repeat depth is sufficient to identify error rate
-    // (single monotone condition: when sub_solid_distinct < 10 or mean_solid_obs < 2.0, error rate is unidentifiable from low coverage)
-    if (med_len >= 500 && sub_solid_distinct >= 10) {
-        double mean_solid_obs = static_cast<double>(sub_obs_solid) / static_cast<double>(sub_solid_distinct);
-        if (mean_solid_obs >= 2.0 && sub_obs_total >= 500) {
-            double p_solid_21 = static_cast<double>(sub_obs_solid) / static_cast<double>(sub_obs_total);
-            double eps_p0 = 1.0 - std::pow(std::max(p_solid_21, 1e-6), 1.0 / static_cast<double>(K_SKETCH));
-            if (eps_p0 > 0.05) {
-                stats.eps_hat = eps_p0;
-                stats.status = -7;
-                return stats;
+    // Single depth-free, length-step-free dispatch law for single-end reads:
+    // Estimate true per-base sequencing error directly from pairwise banded edit distance on the Pass-0 reservoir
+    // (invariant to library depth from 5x to 10,000x and free of any hard read-length step).
+    // Above eps > 0.015 ((1 - eps)^25 < 0.69 exact 25-mer survival), dispatch to the error-tolerant minimizer + banded-NW engine.
+    if (!is_paired && seq_res.size() >= 4) {
+        int n_probe_pairs = 0;
+        bool allow_rc_p0 = (stranded_mode == 0 || stranded_mode == 3);
+        double eps_df = lr_estimate_depth_free_error(seq_res, allow_rc_p0, n_probe_pairs);
+        seq_res.clear();
+        seq_res.shrink_to_fit();
+        if (n_probe_pairs >= 3 && eps_df > 0.015) {
+            std::vector<std::string> lr_reads;
+            lr_reads.reserve(static_cast<size_t>(n_reads_total));
+            int rc_lr = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>&) {
+                for (const auto& s : c1) lr_reads.push_back(s);
+            });
+            if (rc_lr != 0) { stats.status = rc_lr; return stats; }
+            int km_u = 12, nl_u = 0;
+            int lr_sm = (stranded_mode == 2) ? 1 : stranded_mode;
+            auto lr_isos = run_denovo_longread_core(std::move(lr_reads), n_threads, lr_sm, eps_df, km_u, nl_u);
+            std::ofstream fout(out_fasta_path);
+            if (!fout) { stats.status = -3; return stats; }
+            for (const auto& x : lr_isos) {
+                fout << ">WEFT_L" << x.locus_id << "_T" << x.iso_idx
+                     << " abundance=" << x.support << " len=" << x.seq.size()
+                     << " mode=longread_denovo\n" << x.seq << "\n";
             }
+            stats.k_used = km_u;
+            stats.eps_hat = eps_df;
+            stats.n_unitigs = static_cast<int>(lr_isos.size());
+            stats.n_loci = nl_u;
+            stats.n_transcripts = static_cast<int>(lr_isos.size());
+            stats.status = 0;
+            return stats;
         }
+    } else {
+        seq_res.clear();
+        seq_res.shrink_to_fit();
     }
 
     // Depth-invariant k derived from solid k-mer cardinality G_solid 
@@ -2823,7 +2887,7 @@ static DeNovoStats run_denovo_pipeline(
                 }
                 for (const auto& kv : mb) cm0.bins.push_back({static_cast<double>(kv.first), kv.second});
             } else {
-                cm0.bins.push_back({std::max(15.0, static_cast<double>(med_len)), 1.0});
+                cm0.bins.push_back({std::max(15.0, cm0.read_bp), 1.0});
             }
             d.ch_models.push_back(std::move(cm0));
         }
@@ -3274,7 +3338,8 @@ int weft_ref_assemble_c(
 #include <Python.h>
 static PyMethodDef WeftCoreMethods[] = {{nullptr, nullptr, 0, nullptr}};
 static struct PyModuleDef weftcoremodule = {
-    PyModuleDef_HEAD_INIT, "_weft_core", "WEFT native C++20/OpenMP core", -1, WeftCoreMethods
+    PyModuleDef_HEAD_INIT, "_weft_core", "WEFT native C++20/OpenMP core", -1, WeftCoreMethods,
+    nullptr, nullptr, nullptr, nullptr
 };
 PyMODINIT_FUNC PyInit__weft_core(void) {
     return PyModule_Create(&weftcoremodule);

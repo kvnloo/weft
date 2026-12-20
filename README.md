@@ -2,7 +2,7 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/weft/blob/main/paper/WEFT.pdf)
 
-**v0.5.2** · Unified zero-tuning, flagship-scale *de novo* and reference-guided isoform transcriptome assembler.
+**v0.6.0** · Unified zero-tuning, flagship-scale *de novo* and reference-guided isoform transcriptome assembler.
 
 https://github.com/user-attachments/assets/e8701945-349e-4106-9721-095df32704f9
 
@@ -12,14 +12,13 @@ WEFT (`weft-asm`) assembles full-length isoforms from short reads, long reads (P
 
 It can also write a per-cell isoform matrix (`--cell-matrix`) and annotate *de novo* transcripts against proteins with [PARALLAX](https://pypi.org/project/parallax-align/).
 
-> The linked PDF describes the v0.2.0 architecture; this README reflects v0.5.2.
+> The linked PDF describes the v0.2.0 architecture; this README reflects v0.6.0.
 
-## What's new in v0.5.2
+## What's new in v0.6.0
 
-- **Data-driven alt-TSS/TES calibration:** replaces the fixed 0.65 Kirchhoff allowance with empirical leave-one-out residual dispersion and replaces the asymmetric 0.05/0.03 sharp-peak nulls with a length-scaled symmetric rate (`min(0.05, 30 / L_lr)`).
-- **Stronger reference-guided accuracy:** human chr22 short PE reaches 53.16 intron-chain F1 (ahead of StringTie 3.0.3 at 51.51), chr22 ONT 87.05, chr22 hybrid 85.67, SIRV PE 35.15, and real 838K MinION direct RNA 38.79 (with an honest −1.78 trade-off on simulated SIRV ONT: 61.24 → 59.46).
-- **Smooth splice-motif prior:** removes the discontinuous 20-junction step in favor of a smooth unconditional conjugate prior over the 256 dinucleotide-pair space.
-- **v0.5.1 fixes included:** post-validation chimeric fragment clipping, split-mate retention, mate-unmapped R2 strand handling, RF/unstranded de novo gap-bridge orientation, and cross-cell bridge abundance conservation.
+- **Native noisy long-read *de novo* assembly:** single-end noisy reads (routed via a depth-free pairwise banded edit-rate probe `eps_df > 0.015`, invariant to library depth and read length) now assemble natively *de novo* via terminal polyA trimming, canonical minimizers, splice-gap isoform partitioning, and anchor-banded consensus polishing — reaching 91.78 F1 (100.0% precision, 0.00% chimera, 134/158 isoform-exact, 2.29s) on Human chr22 ONT and 85.00 F1 (100.0% precision, 0.00% chimera, 49/69 isoform-exact, 1.02s) on Lexogen SIRV ONT with zero reference genome.
+- **Exact chain-rule locus existence:** unifies single-exon and multi-exon background enrichment (`P(y) = P(W_total | mu_bg) * P(y | W_total)`), lifting Lexogen SIRV ONT 59.46 → 60.71, *D. melanogaster* 19.12 → 19.87, *A. thaliana* 7.66 → 8.39, and *S. pombe* 69.32 → 69.64 (zero single-read null false positives; exact C++/Python parity).
+- **Direct-RNA `U` reverse-strand fix & read-order invariance:** `revcomp_str` now maps `U`/`u` → `A`, and content-hashed KMV sampling + canonical read ordering make noisy long-read *de novo* output byte-identical under random FASTQ row shuffling and across thread counts.
 
 Full release history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -47,7 +46,7 @@ weft assemble --bam sample.bam --ref genome.fa -G annotation.gtf -o isoforms.gtf
 # 10x single-cell with cross-cell phasing and a cell-by-isoform matrix
 weft assemble --bam scrna.bam --ref genome.fa --umi --cell-matrix cell_isoforms.tsv -o scrna_isoforms.gtf
 
-# De novo from raw FASTQ (short reads or HiFi; handles U bases)
+# De novo from raw FASTQ (short PE, PacBio HiFi, or noisy ONT cDNA/direct RNA; handles U bases)
 weft assemble -1 R1.fq.gz -2 R2.fq.gz --stranded reverse -t 16 -o denovo_transcripts.fa
 
 # De novo plus PARALLAX protein annotation
@@ -71,7 +70,7 @@ hits = weft.annotate_with_parallax("denovo.fa", "proteome.fa", out_tsv="annotati
 2. **Splice consolidation.** Junctions merge by error-rate-calibrated Bayesian posteriors; optional `-G` guide introns and alternative TSS/TES detection refine each locus.
 3. **One MDL core.** A fragment-length-aware compatibility kernel, Gamma-Poisson EM, and Fisher-Laplace model complexity choose the smallest isoform set that explains the reads.
 4. **Single-cell phasing.** Native C++ joint EM links distant exons across cells, and an Empirical-Bayes per-cell EM writes `--cell-matrix`.
-5. **Streaming de novo engine.** Reads stream in 64K chunks; k comes from a HyperLogLog cardinality sketch, and a counting Bloom filter is sized to the data (≤ 4 GB).
+5. **Unified de novo engine.** Short reads and HiFi stream in 64K chunks with HyperLogLog-sized k and a data-sized counting Bloom filter (≤ 4 GB); single-end reads with depth-free pairwise edit rate `eps_df > 0.015` automatically route to polyA-trimmed canonical minimizer chaining, splice-gap isoform partitioning, and anchor-banded Needleman-Wunsch consensus polishing.
 
 ## Benchmarks
 
@@ -83,49 +82,47 @@ Every run uses one binary with no dataset-specific tuning, head-to-head with Str
 
 **Reference-guided and hybrid** (`gffcompare` intron-chain F1 / base precision / time / peak RAM; no `-G`):
 
-| Dataset | WEFT v0.5.0 | **WEFT v0.5.2** | StringTie 3.0.3 | IsoQuant 4.2.0 |
+| Dataset | WEFT v0.5.2 | **WEFT v0.6.0** | StringTie 3.0.3 | IsoQuant 4.2.0 |
 |---|---:|---|---|---|
-| Human chr22 ONT (158 isoforms, simulated) | 85.80 | **87.05** / **100.0%** / 0.51s / 106 MB | 75.01 / 99.5% / 0.12s | 76.92 / 99.5% / 5.31s |
-| Human chr22 hybrid (simulated) | 84.81 | **85.67** / 99.1% / 0.74s / 137 MB | 63.89 / 98.9% / 0.24s | — |
-| Human chr22 short PE (simulated) | 50.50 | **53.16** / 99.0% / 0.61s / 134 MB | 51.51 / 98.9% / 0.17s | — |
-| Lexogen SIRV ONT (69 isoforms) | 61.24 | **59.46** / **100.0%** / 0.22s / 57 MB | 47.62 / 100.0% / 0.04s | 49.38 / 100.0% / 4.78s |
-| Lexogen SIRV hybrid | 59.98 | **61.20** / **100.0%** / 0.60s / 65 MB | 42.09 / 100.0% / 0.09s | — |
-| Lexogen SIRV short PE | 32.70 | **35.15** / **100.0%** / 0.35s / 64 MB | 29.71 / 99.8% / 0.05s | — |
-| Real MinION direct RNA (SRR12961088, 838K reads) | 33.77 | **38.79** / 75.7% / 18.74s / 307 MB | 24.40 / 97.0% / 11.6s | 25.56 / 98.3% / 292.4s |
-| Real *S. pombe* NovaSeq PE (SRR24726866, 1M pairs) | 68.03 | **69.32** / **90.0%** / 4.40s / 146 MB | 65.20 / 79.8% / 2.74s | — |
-| Real *D. melanogaster* HiSeq PE (DRR051048, 1M pairs) | 17.97 | 19.12 / 94.9% / 7.03s / 195 MB | **22.24** / 97.3% / 3.63s | — |
-| Real *A. thaliana* HiSeq PE (DRR016125, 500K pairs) | 7.21 | 7.66 / 97.9% / 3.09s / 125 MB | **9.48** / 98.5% / 1.81s | — |
-| Mouse chr9 4 Mb ultra-sparse ONT (IsoQuant test set) | 9.25 | 9.39 / 90.4% / 0.36s / 61 MB | 8.35 / 86.0% / 0.28s | **15.11** / 91.8% / 3.03s |
+| Human chr22 ONT (158 isoforms, simulated) | 87.05 | **87.05** / **100.0%** / 0.49s / 107 MB | 75.01 / 99.5% / 0.12s | 76.92 / 99.5% / 5.31s |
+| Human chr22 hybrid (simulated) | 85.67 | **85.67** / 99.1% / 0.70s / 146 MB | 63.89 / 98.9% / 0.24s | — |
+| Human chr22 short PE (simulated) | 53.16 | **53.16** / 99.0% / 0.62s / 141 MB | 51.51 / 98.9% / 0.17s | — |
+| Lexogen SIRV ONT (69 isoforms) | 59.46 | **60.71** / **100.0%** / 0.22s / 58 MB | 47.62 / 100.0% / 0.04s | 49.38 / 100.0% / 4.78s |
+| Lexogen SIRV hybrid | 61.20 | **61.20** / **100.0%** / 0.59s / 68 MB | 42.09 / 100.0% / 0.09s | — |
+| Lexogen SIRV short PE | 35.15 | **35.15** / **100.0%** / 0.35s / 66 MB | 29.71 / 99.8% / 0.05s | — |
+| Real MinION direct RNA (SRR12961088, 838K reads) | 38.79 | **38.45** / 75.0% / 18.02s / 427 MB | 24.40 / 97.0% / 11.6s | 25.56 / 98.3% / 292.4s |
+| Real *S. pombe* NovaSeq PE (SRR24726866, 1M pairs) | 69.32 | **69.64** / **89.9%** / 4.02s / 168 MB | 65.20 / 79.8% / 2.74s | — |
+| Real *D. melanogaster* HiSeq PE (DRR051048, 1M pairs) | 19.12 | 19.87 / 94.9% / 6.81s / 215 MB | **22.24** / 97.3% / 3.63s | — |
+| Real *A. thaliana* HiSeq PE (DRR016125, 500K pairs) | 7.66 | 8.39 / 97.9% / 3.03s / 136 MB | **9.48** / 98.5% / 1.81s | — |
+| Mouse chr9 4 Mb ultra-sparse ONT (IsoQuant test set) | 9.39 | 9.11 / 89.4% / 0.21s / 62 MB | 8.35 / 86.0% / 0.28s | **15.11** / 91.8% / 3.03s |
 
-***De novo* paired-end** (F1 / precision / chimera rate / time / peak RAM):
+***De novo* paired-end short reads** (`eval_denovo`: ≥ 85% target coverage and ≥ 95% identity via `minimap2 -x asm20`; F1 / precision / chimera rate / time / peak RAM):
 
-| Dataset | WEFT v0.4.0 | **WEFT v0.5.0** | RNA-Bloom 2.0.1 | Trinity 2.16.5 |
+| Dataset | WEFT v0.5.2 | **WEFT v0.6.0** | RNA-Bloom 2.0.1 | Trinity 2.16.5 |
 |---|---:|---|---|---|
-| Human chr22 (simulated) | 57.23 | 53.91 / **80.6%** / **4.85%** / **3.13s** / **334 MB** | 57.35 / 75.6% / 7.6% / 8.29s / 4578 MB | **60.49** / 78.1% / 6.2% / 22.47s / 813 MB |
-| Lexogen SIRV (69 isoforms) | 49.86 | 49.50 / 55.1% / **22.45%** / **1.29s** / **126 MB** | **51.73** / 58.5% / 24.5% / 5.69s / 2124 MB | 46.86 / 43.5% / 35.5% / 12.58s / 1083 MB |
-| Real *S. pombe* NovaSeq (500K pairs) | 32.61 | 32.60 / **89.7%** / **4.50%** / 159.0s / **2024 MB** | **34.75** / 85.4% / 6.3% / 47.1s / 9423 MB | Timed out at > 900s (26% complete) |
+| Human chr22 (simulated, reverse) | 53.91 | 53.91 / **80.6%** / **4.85%** / **1.61s** / **320 MB** | 57.35 / 75.6% / 7.6% / 8.29s / 4578 MB | **60.49** / 78.1% / 6.2% / 22.47s / 813 MB |
+| Lexogen SIRV (69 isoforms, reverse) | 49.50 | 49.50 / 55.1% / **22.45%** / **0.63s** / **114 MB** | **51.73** / 58.5% / 24.5% / 5.69s / 2124 MB | 46.86 / 43.5% / 35.5% / 12.58s / 1083 MB |
+| Real *S. pombe* NovaSeq (500K pairs, unstranded) | 32.60 | 32.64 / **89.7%** / **4.52%** / 103.07s / **2010 MB** | **34.75** / 85.4% / 6.3% / 47.1s / 9423 MB | Timed out at > 900s (26% complete) |
+
+***De novo* noisy long reads (depth-free `eps_df > 0.015`, zero reference genome)** (`eval_denovo` ≥ 85% cov & ≥ 95% id: F1 / precision / sensitivity / chimera rate / isoform-exact [≥ 95% q&t cov, < 12 bp indel] / time / peak RAM):
+
+| Dataset | WEFT v0.5.2 | **WEFT v0.6.0 (public API)** |
+|---|---|---|
+| Human chr22 ONT (158 isoforms, 5.5K reads, simulated) | Refused (`ValueError`) | **91.78** / **100.0%** / 84.8% / **0.00%** / 134/158 / 2.29s / 240 MB |
+| Lexogen SIRV ONT (69 isoforms, 3.5K reads, simulated) | Refused (`ValueError`) | **85.00** / **100.0%** / 73.9% / **0.00%** / 49/69 / 1.02s / 130 MB |
+| Real MinION direct RNA (SRR12961088, 50K stratified 7-gene reads) | Refused (`ValueError`) | **25.78** / 24.2% / 27.5% / 5.05% / 0/69 / 15.39s / 721 MB |
+| Real MinION direct RNA (SRR12961088, all 838K primary reads) | Refused (`ValueError`) | **8.50** / 5.8% / 15.9% / 30.18% / 1/69 / 166.85s / 6112 MB |
+| Random 1.2-kb DNA null (5,000 reads, direct LR engine & API) | — | **0** loci, **0** false transcripts |
 
 ### Speed and memory
 
-![Systems scaling and zero-reference PARALLAX annotation](figures/fig3_systems_scaling_and_parallax_bridge.png)
-
-- **Human chr22 ONT:** 10.4× faster and 14.1× less RAM than IsoQuant (106 MB vs 1,497 MB), with higher intron-chain F1 (87.05 vs 76.92).
-- **SIRV ONT:** 21.7× faster and 26.3× less RAM than IsoQuant (57 MB vs 1,497 MB); F1 59.46 vs 49.38.
-- **Real 838K-read MinION direct RNA:** 15.6× faster than IsoQuant (18.74 s at 307 MB vs 292.4 s), and ahead of StringTie and IsoQuant on F1 (38.79 vs 24.40 / 25.56).
-- **Real *S. pombe* PE:** locus sensitivity rises from 27.6% to 36.7% (StringTie: 37.7%) at 89.2% base precision (StringTie: 79.8%).
-- **Real *S. pombe* de novo:** 4.7× less RAM than RNA-Bloom (2,024 MB vs 9,423 MB) with higher precision (89.7% vs 85.4%); Trinity timed out after 15 minutes.
-- **PARALLAX annotation:** the 300 longest *S. pombe* de novo transcripts (v0.2.0 output) vs 500 proteins took 99.4 s on one NVIDIA H100, annotating 154 transcripts across 96 proteins, 81 at 100.0% amino-acid identity.
-
-### Scale and stress tests
-
-| Stress test | WEFT v0.4.0 | **WEFT v0.5.0** |
-|---|---|---|
-| Synthetic 50M alignments (10 chromosomes, 25,000 genes) | 196.7 MB peak RSS, 29.7s | **156.0 MB** peak RSS, 62.4s, 25,000/25,000 transcripts |
-| Intron-poor genome (1,000 single-exon genes, 600k reads) | 1,000/1,000 in 0.62s | **1,000/1,000** in 0.85s (100.7 MB; nulls stay at 0 false positives) |
-| 4,000-gene BAM + 1 chromosome-spanning chimeric read | 4,000/4,000 in 7.08s | **4,000/4,000** in **0.61s** (118.5 MB; 11.6× faster) |
-| Sparse 10x 2×2 unspanned bridge (200 cells) | 0% pass | **100%** exact at U = 2–5 (10% at U = 1); 7/1,200 = 0.58% false positives at nominal α = 1% |
-| Real *D. melanogaster* PE scaling (2.1M → 8.6M alignments) | 247.9 MB → 464.5 MB (1.6 GB at 34.3M) | Same bounded streaming design (259.2 MB at 1M pairs) |
-| Direct-RNA FASTQ (U bases) / noisy 10% ONT de novo | Assembles / `ValueError` | **Assembles (U → T)** / depth-gated `ValueError` (sparse HiFi accepted) |
+- **Human chr22 ONT:** 0.49s, 107 MB RAM — 10.8× faster and 14× less RAM than IsoQuant 4.2.0 (5.31s, 1,500 MB).
+- **Lexogen SIRV ONT:** 0.22s, 58 MB RAM — 21.7× faster and 26× less RAM than IsoQuant 4.2.0 (4.78s, 1,500 MB), at F1 60.71 vs 49.38.
+- **Real MinION direct RNA (838K reads):** 18.02s, 427 MB RAM — 16× faster than IsoQuant 4.2.0 (292.4s) at F1 38.45 vs 25.56.
+- **Real *S. pombe* ref-guided (1M pairs):** 4.02s, 168 MB RAM, F1 69.64 vs StringTie 65.20 (89.9% vs 79.8% base precision).
+- **Real *S. pombe* *de novo* (500K pairs):** 103.07s, 2010 MB RAM (4.7× less RAM than RNA-Bloom's 9,423 MB, 89.7% precision, 4.52% chimera).
+- **Real *D. melanogaster* scaling (16 threads):** 248 MB at 2.1M alignments (6.6s), 465 MB at 8.6M (21.9s), and 1.6 GB at 34.3M — 4–10× less RAM than loading the whole BAM.
+- **50M synthetic alignments (10 chroms, 25,000 genes):** 196.7 MB peak RSS in 29.7s, 25,000/25,000 genes recovered.
 
 ### Null calibration and invariants
 
@@ -135,7 +132,7 @@ Every run uses one binary with no dataset-specific tuning, head-to-head with Str
 
 - **Zero false transcripts** on uniform unspliced background (0.2x–5x), 45% partial-chromosome carpets (1x–5x), empty-scaffold 5x nulls, 2% motif-random splice gaps, and 0.2%–2% GT-AG-targeted splice gaps (1x–5x, with and without `--ref`).
 - **No false internal starts** under steep 3' coverage bias (half-life down to 346 bp across 1.5 kb internal exons).
-- **Random DNA, shuffled junctions, and permuted barcodes** all give clean results; 53/53 tests pass.
+- **Random DNA, shuffled junctions, and permuted barcodes** all give clean results; 61/61 tests pass.
 - **C++ and Python solvers agree** on 600/600 random multi-seed graphs; every reference-guided mode runs the same C++ front-end.
 
 <details><summary>Fixed internal constants</summary>
@@ -146,7 +143,7 @@ WEFT exposes zero tuning knobs (no coverage, FPKM/TPM, or k-mer flags). Every be
 
 **Streaming reference front-end** (`weft_bam_ref.hpp`): batch flush 262,144 reads or 128 closed bundles, using BAM mate bounds (≤ 25,000 bp + 1,000 bp read-length margin); local flanking background `max(Q25(left 10 kb unmasked bins), Q25(right 10 kb unmasked bins), 0) / 1000 + 1e-9`, where Q25 is a hand-picked lower quartile; mapping-probability weight `min(1/NH, 1 - 10^(-MAPQ/10))` (MAPQ ≥ 40 or 255 → 1.0); 16-bin per-channel fragment-length quantiles (tlen ≤ 2000; with < 10 pairs, fallback `max(r+20, 2r)`; minimum bin max(15, ·) bp; overlap threshold δ = min(5, max(1, ⌊L/2⌋)) bp, or 0.5 step when `k_overlap > 0`; without channel models, 10 bp rounding into ≤ 16 bins, a `1.5 * med_read_len_bp` floor for merged de novo PE, default 150 bp); `-G` snapping bonus `ln(max(tot_m, 20) + 128)`; minimum intron 20 bp; minimum intronic segment 20 bp; intron support `cnt >= 1.99` (or `cnt >= 0.90` for `-G` guide introns, plus singleton admission for `0.90 <= cnt < 1.99`, `pd <= 1.001`, ≥ 10 bp overhang in a validated spliced locus), validated by `local_channel_mdl_branch_test` with `eps_j = max(1e-3, meps^2)` (5× for non-canonical motifs, `n_branches` 16 vs 3, parent floor 0.25 × max count); locus `eps_hat = max(1e-3, mean_e^2)`; library-wide canonical motif set (≥ 1% frequency, smooth unconditional conjugate prior with +0.5 Jeffreys plus +2.0 GTAG / +0.2 GCAG and ATAC pseudo-counts, OOB log(0.5/128)); junction snapping radius 0 if err < 0.015 and canonical, else 1–8 bp (micro-snap ±4 bp when err ≥ 0.02); retained-intron error rate 0.05 (≥ 2 full-span reads); island dip and bundle gap 50 bp (mate dip bridge ≤ 350 bp, mate cluster span ≤ 25,000 bp, unique bridge ≤ 4 hops); outer unspliced segment floor 1% of the locus peak junction; long-read alt-TSS/TES sharp peaks (unpaired, aligned ≥ 250 bp, span ≥ 300, ≥ 3 nodes, ≥ 5 hits, ≥ 40 bp exon, ≥ 45% within ±15 bp, symmetric length-scaled null `min(0.05, 30 / med_long_read_len_bp)`) or a leave-one-out Kirchhoff flow-excess test (`p0(u) = min(0.95, 1 - allow_loo * exp(-gamma_loo * L_u))`, where `allow_loo = max(0, 1 - max(sqrt(max(phi, 0.05)), Q75_loo_residual))` falls back to `1 - sqrt(0.05)` with a single calibrating exon, `gamma_loo` in [0, 0.005], abstaining without a calibrating exon); BAM header caps 512 MB text, 64 MB record, 2M references, 4096 bp names.
 
-**Streaming de novo front-end** (`weft_core.cpp`): chunk size 65,536 reads; 14-bit HyperLogLog (16 KB) plus a 1/64-subsampled 21-mer solid sketch (8 MB) for a birthday-bound k ∈ [19, 31] (`(2 * G_solid)^2 / 0.001`, ≤ median length / 3); canonical 2-bit counting Bloom filter of 32 × raw bases (8 MB to 4 GB) above 5M bases; noisy long-read guard `med_len >= 500 && sub_solid_distinct >= 10 && mean_solid_obs >= 2.0 && sub_obs_total >= 500 && eps > 0.05 -> ValueError`; Poisson E[C | C ≥ 2] error correction gated at ≥ 100 solid k-mers and mean ≥ 3.0 (10 fixed-point iterations); dead-end tips ≤ 2k + 4; read-anchored gap bridge (≥ 2 reads, window k + 45 bp); paired-end overlap ≥ 13 bp (≥ 2 pairs); reverse-complement dedup at ≥ 75% of 32 sampled interior k-mers; minimum contig max(100, 2k) bp.
+**Streaming de novo front-end** (`weft_core.cpp`): chunk size 65,536 reads; 14-bit HyperLogLog (16 KB) plus a 1/64-subsampled 21-mer solid sketch (8 MB) for a birthday-bound k ∈ [19, 31] (`(2 * G_solid)^2 / 0.001`, ≤ median length / 3); canonical 2-bit counting Bloom filter of 32 × raw bases (8 MB to 4 GB) above 5M bases; noisy long-read routing: 4,096-read content-hashed KMV sample (`k_probe = 11`, `w = 5`, max 32 reads/minimizer, up to 96 pairs with `>= 5` anchors, span `>= 180` bp & mutual overlap `>= 0.75 * max_len`, inter-anchor gap `<= 200` bp and `<= max(20, 0.25*d)`, requiring `>= 3` pairs, `>= 300` bp, and `<= 50%` staggered dovetails [overhang `> max(40, 0.25 * min_len)`] so shotgun fragments stay on the k-mer engine) dispatches single-end reads with `eps_df > 0.015` to `weft_denovo_lr.hpp` (polyA/polyT tail trim: length `>= 40` bp, `+1/-5` suffix/prefix scan, min tail `12` bp at `>= 85%` A/T; canonical minimizers `w = 5`, `k_m` in `{11, 12, 13}` from `floor(ln(0.35)/ln(1 - clamp(eps_df, 0.02, 0.25)))`, posting cap `128`, top `6` link candidates, up to `80` sampled minimizers, up to `3` links/read with `>= 5` anchors, span `>= 180` bp, mutual indexed overlap `>= 0.75 * max_len`, anchor density `>= 1/90` bp, end overhangs `<= 150` bp; isoform clustering: cap `512` clusters/locus, top `16` candidates via `<= 64` minimizers, `>= 4` anchors, overlap `>= 0.55 * min_len`, splice-gap tolerance `max(20, 2.5*sqrt(eps*d) + 0.10*d)`, end overhang `<= 60` bp, partial-read truncation check `< 0.65 * tlen` requiring `min(t_left, t_right) <= 120` and `tlen <= 2.5 * qlen`; banded NW consensus: match `+2`, mismatch `-2`, gap `-3`, band `max(12, diff + 0.25*max_l)`, max gap `400` bp, flank `120` bp, max insertion `15` bp, up to `60` reads [top 35 longest + 25 strided], spanning-read filter `n_full_span >= 2`, tip trim `cov >= 3` if `peak >= 10` else `2`, min consensus `150` bp; post-polish dedup `k = 15`: gap `<= 20` bp, anchor density `>= 1/90` bp, full-match `>= 0.85 * max_l`, truncation absorb `>= 0.82 * min_l` & `< 0.25 * parent` [within-locus] or `>= 0.85 * ql`, `q_l/q_r <= 110`, `min(t_l, t_r) <= 130`, `< 0.40 * parent` [cross-locus, `g_inv` cap `64`]; FWER `alpha = 0.01` against `max(0.01, loc_tot * eps^3)`); Poisson E[C | C ≥ 2] error correction gated at ≥ 100 solid k-mers and mean ≥ 3.0 (10 fixed-point iterations); dead-end tips ≤ 2k + 4; read-anchored gap bridge (≥ 2 reads, window k + 45 bp); paired-end overlap ≥ 13 bp (≥ 2 pairs); reverse-complement dedup at ≥ 75% of 32 sampled interior k-mers; minimum contig max(100, 2k) bp.
 
 **Duplicates, UMIs, and cross-cell phasing** (`umi.py`, `cross_cell.py`, `weft_core.cpp`): duplicate shrinkage τ = max(5 m_med, 10); UMI space cap 4^min(L, 12); phasing needs ≥ 5 cells with ≥ 1.0 UMI per side; adaptive permutations `min(50000, max(400, ceil(10 / alpha_bonf)))`; Bonferroni p ≤ 0.01 / n_bridges; permutation strata of `min(16, max(4, n_v/8))` cells (merged if the tail is < 4); nested conditional multinomial EM (25 iterations, Jeffreys +0.5 smoothing, 1e-4 pseudo-count); BIC gate `0.5 * (D_p - 1) * (D_s - 1) * ln(tot_q)`; joint Poisson-Multinomial EM (30 iterations, ≤ 5 starts, 0.01/1e-4 pseudo-counts); transition weight ≥ 0.10; `--cell-matrix` Gamma concentration κ = 2.0 with 15 MAP-EM iterations (so every expressed cell gets a tiny nonzero weight on every isoform of a locus, not exact zeros).
 
@@ -154,13 +151,12 @@ WEFT exposes zero tuning knobs (no coverage, FPKM/TPM, or k-mer flags). Every be
 
 ## Limitations
 
-- **Sparse unguided short reads:** trails StringTie on *D. melanogaster* (19.12 vs 22.24) and *A. thaliana* (7.66 vs 9.48), and IsoQuant on sparse mouse ONT (9.39 vs 15.11), at higher precision.
-- **v0.5.x trade-offs:** the length-scaled symmetric peak null in v0.5.2 lowers simulated Lexogen SIRV ONT F1 from 61.24 to 59.46 (−1.78, still +10.08 ahead of IsoQuant) while lifting human chr22 ONT (+1.25) and hybrid (+1.46); simulated chr22 de novo F1 remains 53.91 vs 57.23 in v0.4.0.
-- **Noisy long reads de novo:** raw reads with > 5% error are rejected; use `--bam` reference-guided mode instead.
-- **Shared repeats:** large single-end gene families sharing an identical internal repeat collapse in de novo mode; paired-end reads mitigate this.
-- **Phasing and nulls:** cross-cell phasing is calibrated to α = 1% (0.58% measured), not zero, and sharply clumped intronic piles can be called as single-exon genes.
-
-Every measured trade-off is listed in [CHANGELOG.md](CHANGELOG.md#known-limitations-in-detail).
+- **Sparse unguided short reads:** trails StringTie on *D. melanogaster* (19.87 vs 22.24) and *A. thaliana* (8.39 vs 9.48), and IsoQuant on sparse mouse ONT (9.11 vs 15.11), at higher precision.
+- **v0.6.0 trade-offs & recurrent two-read junctions:** chain-rule locus admission lifts SIRV ONT (59.46 → 60.71), *D. melanogaster* (+0.75), *A. thaliana* (+0.73), and all six unseen holdouts, with minor dips on real MinION ref-guided (38.79 → 38.45) and mouse chr9 ONT (9.39 → 9.11); it also admits 2–4× more recurrent two-read spurious GT-AG junctions in sparse background (while keeping single-read, uniform, rising-depth, and partial-carpet nulls at 0). Short-read chr22 *de novo* remains 53.91 vs 57.23 in v0.4.0.
+- **Noisy long-read *de novo* limits:** holds single-end long reads in RAM (~721 MB for 50K reads, ~6.0 GB for 838K reads). Heavy 5' truncation and ligation chimeras in wet-lab direct RNA produce extra truncated/chimeric contigs at very high depth (25.78 F1 on 50K stratified MinION reads; 8.50 F1 on all 838K reads). Trim long shared sequencing adapters/primers (≥ 60 bp identical ends) before noisy long-read *de novo* assembly. Splicing differences under 20 bp, contained alternative starts/ends at equal depth, and equal-length mutually exclusive exons are generally merged, and raw error rates ≥ 18% degrade assembly; use `--bam` when a reference genome is available.
+- **Clumpy unspliced background:** when a chromosome has sharp 1-kb coverage spikes (~5× over local flanks), WEFT calls ~68 single-exon transcripts per Mb because local spikes look like real single-exon genes.
+- **Guided (`-G`) numbers:** guided scores on *A. thaliana* and mouse chr9 used the evaluation annotation itself as the guide; StringTie `-G` on the same files is higher.
+- **Very high-copy repeats (short-read *de novo*):** exact k-mer de Bruijn assembly without a reference cannot resolve repeats longer than the paired-end insert.
 
 ## Citation
 
@@ -168,7 +164,7 @@ Every measured trade-off is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026weft,
   author  = {Tarashansky, Alexander},
   title   = {WEFT: Unified Zero-Tuning De Novo and Reference-Guided Isoform Transcriptome Assembly},
-  version = {0.5.2},
+  version = {0.6.0},
   year    = {2026},
   url     = {https://github.com/openevidence/weft}
 }

@@ -951,8 +951,8 @@ def test_v040_direct_rna_u_bases_depth_invariant_k_and_noisy_long_read_guard():
                     if rng.random() < 0.10:
                         s[p] = rng.choice([b for b in "ACGT" if b != s[p]])
                 f.write(f"@ont{i}\n{''.join(s)}\n+\n{'I'*len(s)}\n")
-        with pytest.raises(ValueError, match="noisy long reads"):
-            assemble_denovo(fq_n, os.path.join(td, "n.fa"), threads=2, stranded="forward")
+        res_n = assemble_denovo(fq_n, os.path.join(td, "n.fa"), threads=2, stranded="forward")
+        assert res_n.n_transcripts >= 1, f"Expected noisy 10%-error long reads to assemble cleanly, got {res_n}"
 
 
 def test_v040_nh_multimapper_weighting_and_guide_gtf():
@@ -2083,3 +2083,345 @@ def test_nagnag_3bp_alt_splice_preserved_with_and_without_ref():
             pysam.sort("-o", b, u)
             txs = assemble_reference(b, os.path.join(td, f"o_{minor_n}_{use_ref}.gtf"), ref_fasta=(fa if use_ref else None), threads=2)
             assert len(txs) == 2, f"NAGNAG lost for minor={minor_n}, use_ref={use_ref}: got {len(txs)}"
+
+
+def test_v060_noisy_ont_denovo_resolves_two_isoforms_and_rejects_random_dna():
+    """Error-tolerant noisy long-read de novo resolves two 9%-error ONT isoforms differing by a 180-bp
+    skipped exon cleanly, is thread-deterministic (1 vs 4 threads), and emits 0 FPs on random DNA."""
+    rng = np.random.default_rng(601)
+    e1 = "".join(rng.choice(list("ACGT"), size=450))
+    e2 = "".join(rng.choice(list("ACGT"), size=180))
+    e3 = "".join(rng.choice(list("ACGT"), size=450))
+    iso_a = e1 + e2 + e3
+    iso_b = e1 + e3
+
+    def mutate(seq, rate=0.09):
+        out = []
+        for ch in seq:
+            u = rng.random()
+            if u < rate * 0.6:
+                out.append(rng.choice([b for b in "ACGT" if b != ch]))
+            elif u < rate * 0.8:
+                continue
+            elif u < rate:
+                out.append(ch)
+                out.append(rng.choice(list("ACGT")))
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "ont2.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for seq_ref, n_r in [(iso_a, 45), (iso_b, 40)]:
+                for _ in range(n_r):
+                    ms = mutate(seq_ref, 0.09)
+                    f.write(f"@r{rid}\n{ms}\n+\n{'I' * len(ms)}\n")
+                    rid += 1
+        ofa = os.path.join(td, "out.fa")
+        res = assemble_denovo(fq, ofa, threads=4, stranded="forward")
+        assert res.n_transcripts == 2, f"Expected 2 noisy ONT isoforms, got {res}"
+        seqs = [l.strip() for l in open(ofa) if l.strip() and not l.startswith(">")]
+        lens = sorted(len(s) for s in seqs)
+        assert abs(lens[0] - len(iso_b)) <= 35 and abs(lens[1] - len(iso_a)) <= 35, f"Unexpected lengths: {lens}"
+
+        ofa1 = os.path.join(td, "out1.fa")
+        assemble_denovo(fq, ofa1, threads=1, stranded="forward")
+        assert open(ofa, "rb").read() == open(ofa1, "rb").read()
+
+        nfq = os.path.join(td, "rand.fq")
+        with open(nfq, "w") as f:
+            for i in range(1000):
+                s = "".join(rng.choice(list("ACGT"), size=1000))
+                f.write(f"@n{i}\n{s}\n+\n{'I' * 1000}\n")
+        rn = assemble_denovo(nfq, os.path.join(td, "n.fa"), threads=4, stranded="unstranded")
+        assert rn.n_transcripts == 0, f"Random noisy long-read DNA emitted {rn.n_transcripts} FPs!"
+
+
+def test_v060_noisy_ont_denovo_rejects_lone_chimeric_fusion_read():
+    """A lone chimeric fusion read bridging two unrelated noisy ONT transcripts never fuses them."""
+    rng = np.random.default_rng(602)
+    tx_a = "".join(rng.choice(list("ACGT"), size=900))
+    tx_b = "".join(rng.choice(list("ACGT"), size=900))
+
+    def mut(seq):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < 0.08 else c for c in seq)
+
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "chim.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for t in (tx_a, tx_b):
+                for _ in range(30):
+                    s = mut(t)
+                    f.write(f"@r{rid}\n{s}\n+\n{'I' * len(s)}\n")
+                    rid += 1
+            sc = mut(tx_a + tx_b)
+            f.write(f"@chim0\n{sc}\n+\n{'I' * len(sc)}\n")
+        ofa = os.path.join(td, "c.fa")
+        res = assemble_denovo(fq, ofa, threads=4, stranded="forward")
+        seqs = [l.strip() for l in open(ofa) if l.strip() and not l.startswith(">")]
+        assert len(seqs) == 2 and all(len(s) <= 1050 for s in seqs), f"Chimeric fusion leaked: {[len(s) for s in seqs]}"
+
+
+def test_v060_chain_rule_locus_existence_parity_and_null_calibration():
+    """Exact chain-rule locus existence P(y)=P(W_total|mu_bg)*P(y|W_total) recovers sparse 2-exon genes
+    above local background with exact C++==Python parity while keeping 0 FPs on uniform background."""
+    dag_gene = SegmentDAG(
+        n_nodes=2,
+        lengths=np.array([2000.0, 1200.0]),
+        edges={0: [1], 1: []},
+        in_edges={0: [], 1: [0]},
+        start_nodes={0},
+        end_nodes={1},
+        n_loci_genome=20000,
+        locus_len_bp=3200.0,
+        bg_density_per_bp=0.0005,
+        eps_hat=0.001,
+        phi_disp=0.05,
+        alpha_fwer=0.01,
+    )
+    meus = [
+        MEU(path=(0,), weight=28.0),
+        MEU(path=(1,), weight=13.0),
+        MEU(path=(0, 1), weight=3.0),
+    ]
+    s_cpp = solve_locus_cpp(dag_gene, meus)
+    s_py = solve_locus_python(dag_gene, meus)
+    assert s_cpp.paths == [(0, 1)] and s_py.paths == [(0, 1)]
+    assert abs(s_cpp.delta_mdl - s_py.delta_mdl) < 1e-4
+
+    dag_null = SegmentDAG(
+        n_nodes=2,
+        lengths=np.array([2000.0, 1200.0]),
+        edges={0: [1], 1: []},
+        in_edges={0: [], 1: [0]},
+        start_nodes={0},
+        end_nodes={1},
+        n_loci_genome=20000,
+        locus_len_bp=3200.0,
+        bg_density_per_bp=44.0 / 3200.0,
+        eps_hat=0.001,
+        phi_disp=0.05,
+        alpha_fwer=0.01,
+    )
+    assert solve_locus_cpp(dag_null, meus).paths == []
+    assert solve_locus_python(dag_null, meus).paths == []
+
+
+def test_v060_direct_rna_u_reverse_strand_polya_and_dominant_gene():
+    """Direct-RNA U bases assemble under forward/reverse/unstranded, variable 20-150A polyA tails do not
+    duplicate contigs, and a single dominant gene (1,000 noisy reads) stays in 1 intact locus."""
+    rng = np.random.default_rng(701)
+
+    def mut(seq, rate=0.08):
+        out = []
+        for ch in seq:
+            u = rng.random()
+            if u < rate * 0.6:
+                out.append(rng.choice([b for b in "ACGT" if b != ch]))
+            elif u < rate * 0.8:
+                continue
+            elif u < rate:
+                out.append(ch)
+                out.append(rng.choice(list("ACGT")))
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    with tempfile.TemporaryDirectory() as td:
+        tx_u = "".join(rng.choice(list("ACGU"), size=900))
+        fq_u = os.path.join(td, "u.fq")
+        with open(fq_u, "w") as f:
+            for i in range(50):
+                s = mut(tx_u.replace("U", "T"), 0.08).replace("T", "U")
+                f.write(f"@u{i}\n{s}\n+\n{'I'*len(s)}\n")
+        for st in ("forward", "reverse", "unstranded"):
+            r = assemble_denovo(fq_u, os.path.join(td, f"u_{st}.fa"), threads=4, stranded=st)
+            assert r.n_transcripts == 1, f"Direct-RNA U failed under {st}: {r}"
+
+        fq_pa = os.path.join(td, "pa.fq")
+        with open(fq_pa, "w") as f:
+            rid = 0
+            for _ in range(20):
+                t = "".join(rng.choice(list("ACGT"), size=850))
+                for _ in range(25):
+                    s = mut(t + "A" * int(rng.integers(20, 151)), 0.08)
+                    f.write(f"@p{rid}\n{s}\n+\n{'I'*len(s)}\n")
+                    rid += 1
+        r_pa = assemble_denovo(fq_pa, os.path.join(td, "pa.fa"), threads=4, stranded="forward")
+        assert r_pa.n_transcripts == 20, f"PolyA tail over-splitting: got {r_pa.n_transcripts} for 20 genes"
+
+        g1 = "".join(rng.choice(list("ACGT"), size=1000))
+        fq_d = os.path.join(td, "dom.fq")
+        with open(fq_d, "w") as f:
+            for i in range(1000):
+                s = mut(g1, 0.05)
+                f.write(f"@s{i}\n{s}\n+\n{'I'*len(s)}\n")
+        r_d = assemble_denovo(fq_d, os.path.join(td, "dom.fa"), threads=4, stranded="forward")
+        assert r_d.n_loci == 1 and r_d.n_transcripts == 1, f"Dominant gene shattered: {r_d}"
+
+
+def test_v060_depth_free_router_ladder_length_and_shuffle_invariance():
+    """Depth-free router handles moderate depth (10% err / 10 reads), 490 vs 510 bp reads with zero
+    length cliff, and produces byte-identical FASTA when input FASTQ read order is randomly shuffled."""
+    rng = np.random.default_rng(702)
+
+    def mut(seq, rate):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < rate else c for c in seq)
+
+    with tempfile.TemporaryDirectory() as td:
+        recs = []
+        rid = 0
+        for _ in range(15):
+            t = "".join(rng.choice(list("ACGT"), size=900))
+            for _ in range(10):
+                s = mut(t, 0.10)
+                recs.append(f"@r{rid}\n{s}\n+\n{'I'*len(s)}\n")
+                rid += 1
+        fq_a = os.path.join(td, "a.fq")
+        fq_b = os.path.join(td, "b.fq")
+        open(fq_a, "w").writelines(recs)
+        perm = rng.permutation(len(recs))
+        open(fq_b, "w").writelines(recs[i] for i in perm)
+        oa, ob = os.path.join(td, "oa.fa"), os.path.join(td, "ob.fa")
+        ra = assemble_denovo(fq_a, oa, threads=4, stranded="forward")
+        rb_res = assemble_denovo(fq_b, ob, threads=4, stranded="forward")
+        assert ra.n_transcripts >= 14 and ra.n_transcripts == rb_res.n_transcripts
+        assert open(oa, "rb").read() == open(ob, "rb").read(), "Noisy long-read de novo depended on FASTQ row order!"
+
+        for tlen in (490, 510):
+            fq_l = os.path.join(td, f"l{tlen}.fq")
+            with open(fq_l, "w") as f:
+                rid2 = 0
+                for _ in range(12):
+                    t = "".join(rng.choice(list("ACGT"), size=tlen))
+                    for _ in range(20):
+                        s = mut(t, 0.08)
+                        f.write(f"@l{rid2}\n{s}\n+\n{'I'*len(s)}\n")
+                        rid2 += 1
+            rl = assemble_denovo(fq_l, os.path.join(td, f"l{tlen}.fa"), threads=4, stranded="forward")
+            assert rl.n_transcripts == 12, f"Length cliff at {tlen} bp: {rl}"
+
+
+def test_v060_rising_depth_null_and_poisson_depth_preserving_cross_cell_null():
+    """Rising-depth background null (0.2x -> 5.0x gradient across 1 Mb) emits strictly 0 false calls,
+    and a depth-preserving Poisson cross-cell null (cell totals x isoform shares) stays calibrated (<= 2/50)."""
+    rng = np.random.default_rng(703)
+    with tempfile.TemporaryDirectory() as td:
+        G = 1_000_000
+        gseq = "".join(rng.choice(list("ACGT"), size=G))
+        fa = os.path.join(td, "g.fa")
+        open(fa, "w").write(">chr1\n" + gseq + "\n")
+        pysam.faidx(fa)
+        u, bam = os.path.join(td, "u.bam"), os.path.join(td, "grad.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": G}]}
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            rid = 0
+            for blk in range(100):
+                cov = 0.2 + 4.8 * (blk / 99.0)
+                n_r = int(round(cov * 100.0))
+                b0 = blk * 10_000
+                for _ in range(n_r):
+                    pos = b0 + int(rng.integers(0, 9900))
+                    a = pysam.AlignedSegment()
+                    a.query_name = f"g{rid}"
+                    a.query_sequence = gseq[pos:pos + 100]
+                    a.flag = 0
+                    a.reference_id = 0
+                    a.reference_start = pos
+                    a.mapping_quality = 60
+                    a.cigar = [(0, 100)]
+                    a.query_qualities = pysam.qualitystring_to_array("I" * 100)
+                    a.set_tag("NM", 0)
+                    out.write(a)
+                    rid += 1
+        pysam.sort("-o", bam, u)
+        os.remove(u)
+        txs = assemble_reference(bam, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=4)
+        assert len(txs) == 0, f"Rising-depth gradient null emitted {len(txs)} false transcripts!"
+
+    dag = SegmentDAG(
+        n_nodes=5,
+        lengths=np.array([250.0, 250.0, 600.0, 250.0, 250.0]),
+        edges={0: [2], 1: [2], 2: [3, 4], 3: [], 4: []},
+        in_edges={0: [], 1: [], 2: [0, 1], 3: [2], 4: [2]},
+        start_nodes={0, 1},
+        end_nodes={3, 4},
+        n_loci_genome=10,
+        locus_len_bp=1600.0,
+        eps_hat=0.002,
+        phi_disp=0.05,
+        alpha_fwer=0.01,
+    )
+    false_phased = 0
+    for _ in range(50):
+        cell_tot = rng.lognormal(mean=2.0, sigma=0.9, size=40)
+        meus = []
+        for cid, tot in enumerate(cell_tot, start=1):
+            c02 = int(rng.poisson(0.25 * tot))
+            c12 = int(rng.poisson(0.25 * tot))
+            c23 = int(rng.poisson(0.25 * tot))
+            c24 = int(rng.poisson(0.25 * tot))
+            if c02 > 0:
+                meus.append(MEU(path=(0, 2), weight=float(c02), cell_id=cid))
+            if c12 > 0:
+                meus.append(MEU(path=(1, 2), weight=float(c12), cell_id=cid))
+            if c23 > 0:
+                meus.append(MEU(path=(2, 3), weight=float(c23), cell_id=cid))
+            if c24 > 0:
+                meus.append(MEU(path=(2, 4), weight=float(c24), cell_id=cid))
+        sol = solve_locus_cpp(dag, meus)
+        if sol.cross_cell_phased:
+            false_phased += 1
+    assert false_phased <= 2, f"Depth-preserving Poisson cross-cell null emitted {false_phased}/50 false phasings!"
+
+
+def test_v060_single_end_short_shotgun_fragments_at_3pct_stay_on_kmer_engine():
+    """Single-end 150-300 bp shotgun fragments at 3% error do not satisfy whole-molecule overlap and
+    remain on the k-mer de Bruijn engine rather than being misrouted to the long-read engine."""
+    rng = np.random.default_rng(704)
+    txs = ["".join(rng.choice(list("ACGT"), size=1000)) for _ in range(15)]
+
+    def sub_err(seq, rate=0.03):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < rate else c for c in seq)
+
+    with tempfile.TemporaryDirectory() as td:
+        for rlen in (150, 250, 300):
+            fq = os.path.join(td, f"se_{rlen}.fq")
+            with open(fq, "w") as f:
+                rid = 0
+                for t in txs:
+                    n_r = int(round(40 * len(t) / rlen))
+                    for _ in range(n_r):
+                        pos = int(rng.integers(0, len(t) - rlen + 1))
+                        s = sub_err(t[pos:pos + rlen], 0.03)
+                        f.write(f"@r{rid}\n{s}\n+\n{'I'*rlen}\n")
+                        rid += 1
+            res = assemble_denovo(fq, os.path.join(td, f"se_{rlen}.fa"), threads=4, stranded="forward")
+            assert res.k_used >= 19 and res.n_transcripts >= 8, f"SE {rlen}bp @ 3% misrouted: {res}"
+
+
+def test_v060_shared_30bp_terminal_adapters_do_not_merge_unrelated_genes():
+    """Unrelated noisy ONT transcripts flanked by identical 30-bp terminal adapters stay separate."""
+    rng = np.random.default_rng(705)
+    ad5 = "".join(rng.choice(list("ACGT"), size=30))
+    ad3 = "".join(rng.choice(list("ACGT"), size=30))
+
+    def mut(seq, rate=0.08):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < rate else c for c in seq)
+
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "ad30.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for _ in range(25):
+                body = "".join(rng.choice(list("ACGT"), size=900))
+                full = ad5 + body + ad3
+                for _ in range(25):
+                    s = mut(full, 0.08)
+                    f.write(f"@a{rid}\n{s}\n+\n{'I'*len(s)}\n")
+                    rid += 1
+        res = assemble_denovo(fq, os.path.join(td, "ad30.fa"), threads=4, stranded="forward")
+        assert res.n_transcripts == 25, f"30-bp adapters merged genes: got {res.n_transcripts}/25"

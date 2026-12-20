@@ -1094,6 +1094,13 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
                     break
 
     delta_mdl = null_mdl - cur_mdl
+    if active_paths and delta_mdl > 0.0 and dag.k_overlap == 0 and dag.bg_density_per_bp > 0.0:
+        mu_bg_loc = max(dag.bg_density_per_bp * max(dag.locus_len_bp, 100.0), 0.5)
+        if W_total > mu_bg_loc * 2.0:
+            r_bg_loc = 1.0 / max(dag.phi_disp, 0.10)
+            llr_bg_loc = W_total * math.log(W_total / mu_bg_loc) - (W_total + r_bg_loc) * math.log((W_total + r_bg_loc) / (mu_bg_loc + r_bg_loc))
+            if llr_bg_loc > 0.0:
+                delta_mdl += llr_bg_loc
     locus_gate = math.log(max(dag.n_loci_genome, 1) / max(dag.alpha_fwer, 1e-12))
     if not active_paths or delta_mdl <= locus_gate or (W_total / max(len(active_paths), 1) < 2.0):
         return LocusSolution([], [], delta_mdl=delta_mdl, gamma_3p=gamma, theta0=th0)
