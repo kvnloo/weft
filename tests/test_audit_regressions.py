@@ -3089,3 +3089,207 @@ def test_v080_kazi_aoual_exact_variance_and_mixed_null_11_13():
                 if "\ttranscript\t" in l and 'unphased_bridges "0"' in l:
                     ph.add((int(l.split("\t")[3]) - 500) // 3000)
             assert len(ph) <= 2, f"Mixed null at {n_cells} cells had {len(ph)}/60 false phasings"
+
+
+def test_v081_unstranded_lr_rc_symmetry_and_sense_orientation():
+    """Unstranded long-read de novo assembly preserves sense orientation on sense reads (both untailed
+    and polyA-tailed) and produces the exact same canonical contig set (0 diffs up to strand) under full RC."""
+    rng = np.random.default_rng(8101)
+    rc_tbl = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    def rc(s): return s.translate(rc_tbl)[::-1]
+    def mut(seq, rate=0.05):
+        out = []
+        for c in seq:
+            r = rng.random()
+            if r < rate * 0.5: out.append(rng.choice([b for b in "ACGT" if b != c]))
+            elif r < rate * 0.75: continue
+            elif r < rate: out.append(c); out.append(rng.choice(list("ACGT")))
+            else: out.append(c)
+        return "".join(out)
+
+    txs = ["".join(rng.choice(list("ACGT"), size=850)) for _ in range(12)]
+    with tempfile.TemporaryDirectory() as td:
+        for add_pa in (False, True):
+            fq_f = os.path.join(td, f"f_{int(add_pa)}.fq")
+            fq_r = os.path.join(td, f"r_{int(add_pa)}.fq")
+            with open(fq_f, "w") as ff, open(fq_r, "w") as fr:
+                idx = 0
+                for tx in txs:
+                    for _ in range(25):
+                        s = mut(tx, 0.05) + ("A" * 24 if add_pa else "")
+                        q = "I" * len(s)
+                        ff.write(f"@r{idx}\n{s}\n+\n{q}\n")
+                        fr.write(f"@r{idx}\n{rc(s)}\n+\n{q[::-1]}\n")
+                        idx += 1
+            fa_f = os.path.join(td, f"o_f_{int(add_pa)}.fa")
+            fa_r = os.path.join(td, f"o_r_{int(add_pa)}.fa")
+            rf = assemble_denovo(fq_f, fa_f, threads=4, stranded="unstranded")
+            rr = assemble_denovo(fq_r, fa_r, threads=4, stranded="unstranded")
+            assert rf.n_transcripts == 12 and rr.n_transcripts == 12
+            def read_seqs(p):
+                out, cur = [], []
+                for l in open(p):
+                    if l.startswith(">"):
+                        if cur: out.append("".join(cur)); cur = []
+                    else: cur.append(l.strip())
+                if cur: out.append("".join(cur))
+                return out
+            sf, sr = read_seqs(fa_f), read_seqs(fa_r)
+            canon = lambda s: s if s <= rc(s) else rc(s)
+            assert {canon(x) for x in sf} == {canon(x) for x in sr}, "Unstranded LR contigs differed under RC!"
+            if add_pa:
+                # PolyA-tailed reads orient every contig identically in sense on both fwd and RC inputs!
+                assert set(sf) == set(sr), "PolyA-tailed contigs should match identically in sense under RC!"
+            else:
+                # Untailed sense reads orient every contig in sense; RC input emits exact RC contigs!
+                assert {rc(x) for x in sf} == set(sr), "Untailed sense contigs should reverse-complement cleanly!"
+            # Verify all 12 sense-input contigs are oriented in '+' sense relative to truth
+            sense_ok = 0
+            for x in sf:
+                k15 = {x[i:i+15] for i in range(0, len(x) - 15, 10)}
+                for tx in txs:
+                    if sum(1 for k in k15 if k in tx) >= 5:
+                        sense_ok += 1
+                        break
+            assert sense_ok == 12, f"Expected 12/12 contigs in sense orientation, got {sense_ok}/12"
+
+
+def test_v081_q30_q10_fasta_invariance_and_router_rc_symmetry():
+    """The same reads with constant Q30, constant Q10, and as FASTA produce byte-identical assemblies,
+    and Pass-0 routing (k_used, eps_hat) is mirror-symmetric under full RC (including symmetric 5'/3' Q<=2 tails)."""
+    rng = np.random.default_rng(8102)
+    rc_tbl = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    def rc(s): return s.translate(rc_tbl)[::-1]
+    txs = ["".join(rng.choice(list("ACGT"), size=800)) for _ in range(6)]
+    with tempfile.TemporaryDirectory() as td:
+        fq30 = os.path.join(td, "q30.fq")
+        fq10 = os.path.join(td, "q10.fq")
+        fa0 = os.path.join(td, "in.fa")
+        fq_q2f = os.path.join(td, "q2f.fq")
+        fq_q2r = os.path.join(td, "q2r.fq")
+        with open(fq30, "w") as o30, open(fq10, "w") as o10, open(fa0, "w") as ofa, \
+             open(fq_q2f, "w") as oqf, open(fq_q2r, "w") as oqr:
+            idx = 0
+            for tx in txs:
+                for _ in range(25):
+                    s = "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < 0.05 else c for c in tx)
+                    o30.write(f"@r{idx}\n{s}\n+\n{'?'*len(s)}\n")
+                    o10.write(f"@r{idx}\n{s}\n+\n{'+'*len(s)}\n")
+                    ofa.write(f">r{idx}\n{s}\n")
+                    sq2 = s + "G" * 25
+                    qq2 = "I" * len(s) + "#" * 25
+                    oqf.write(f"@r{idx}\n{sq2}\n+\n{qq2}\n")
+                    oqr.write(f"@r{idx}\n{rc(sq2)}\n+\n{qq2[::-1]}\n")
+                    idx += 1
+        p30, p10, pfa = os.path.join(td, "o30.fa"), os.path.join(td, "o10.fa"), os.path.join(td, "ofa.fa")
+        assemble_denovo(fq30, p30, threads=4, stranded="unstranded")
+        assemble_denovo(fq10, p10, threads=4, stranded="unstranded")
+        assemble_denovo(fa0, pfa, threads=4, stranded="unstranded")
+        assert open(p30, "rb").read() == open(p10, "rb").read() == open(pfa, "rb").read()
+
+        pqf, pqr = os.path.join(td, "oq2f.fa"), os.path.join(td, "oq2r.fa")
+        rf = assemble_denovo(fq_q2f, pqf, threads=4, stranded="unstranded")
+        rr = assemble_denovo(fq_q2r, pqr, threads=4, stranded="unstranded")
+        assert rf.k_used == rr.k_used and abs(rf.eps_hat - rr.eps_hat) < 1e-9
+        assert rf.n_transcripts == 6 and rr.n_transcripts == 6
+
+
+def test_v081_high_error_15pct_and_internal_at_tract_preservation():
+    """Pins two critical LR classes: (1) high-error 15% reads recover transcripts cleanly without k_m over-inflation,
+    and (2) transcripts with a sub-terminal 12-bp T-tract 60 bp from the 5' end keep their full 5' sequence."""
+    rng = np.random.default_rng(8103)
+    tx_at = "".join(rng.choice(list("ACGT"), size=60)) + ("T" * 12) + "".join(rng.choice(list("ACGT"), size=828))
+    txs_he = ["".join(rng.choice(list("ACGT"), size=900)) for _ in range(10)]
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Sub-terminal T-tract preservation in forward AND unstranded modes
+        fq_at = os.path.join(td, "at.fq")
+        with open(fq_at, "w") as f:
+            for i in range(40):
+                s = "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < 0.04 else c for c in tx_at)
+                f.write(f"@a{i}\n{s}\n+\n{'I'*len(s)}\n")
+        for st in ("forward", "unstranded"):
+            ofa = os.path.join(td, f"at_{st}.fa")
+            r = assemble_denovo(fq_at, ofa, threads=4, stranded=st)
+            lens = [len(l.strip()) for l in open(ofa) if not l.startswith(">")]
+            assert r.n_transcripts == 1 and lens[0] >= 860, f"5' T-tract falsely trimmed in {st}: lens={lens}"
+        # 2. High-error 15% recovery (50 reads/gene)
+        fq_he = os.path.join(td, "he15.fq")
+        with open(fq_he, "w") as f:
+            rid = 0
+            for t in txs_he:
+                for _ in range(50):
+                    s = "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < 0.15 else c for c in t)
+                    f.write(f"@h{rid}\n{s}\n+\n{'I'*len(s)}\n"); rid += 1
+        rhe = assemble_denovo(fq_he, os.path.join(td, "he15.fa"), threads=4, stranded="unstranded")
+        assert rhe.n_transcripts >= 8, f"High-error 15% recovery collapsed: {rhe.n_transcripts}/10"
+
+
+def test_v081_junk_5p_t_artifact_and_mixed_cdna_strand_rule():
+    """SIGT strand rule (|t_votes|*n_reads >= o_votes^2): a single spurious 5' T-rich artifact read
+    must NOT flip a sense-read contig antisense, while mixed-strand polyA/polyT cDNA and antisense
+    poly(T)-headed first-strand cDNA both orient to true '+' sense, with 0 RC diffs up to strand."""
+    rng = np.random.default_rng(8104)
+    rc_tbl = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+    def rc(s): return s.translate(rc_tbl)[::-1]
+    def mut(seq, rate=0.04):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < rate else c for c in seq)
+    def read_fa(p):
+        out, cur = [], []
+        for l in open(p):
+            if l.startswith(">"):
+                if cur: out.append("".join(cur)); cur = []
+            else: cur.append(l.strip())
+        if cur: out.append("".join(cur))
+        return out
+    def count_sense(seqs, txs):
+        n_ok = 0
+        for x in seqs:
+            k15 = {x[i:i+15] for i in range(0, len(x) - 15, 10)}
+            for tx in txs:
+                if sum(1 for k in k15 if k in tx) >= 5:
+                    n_ok += 1
+                    break
+        return n_ok
+
+    txs = ["".join(rng.choice(list("ACGT"), size=850)) for _ in range(12)]
+    with tempfile.TemporaryDirectory() as td:
+        # Case 1: 39 untailed sense reads + 1 junk 5'-T-run read per gene -> 12/12 sense!
+        fq_j = os.path.join(td, "junk5t.fq")
+        with open(fq_j, "w") as f:
+            rid = 0
+            for tx in txs:
+                for k in range(40):
+                    s = mut(tx, 0.04)
+                    if k == 0: s = ("T" * 30) + s
+                    f.write(f"@j{rid}\n{s}\n+\n{'I'*len(s)}\n"); rid += 1
+        fa_j = os.path.join(td, "junk5t.fa")
+        assemble_denovo(fq_j, fa_j, threads=4, stranded="unstranded")
+        sj = read_fa(fa_j)
+        assert len(sj) == 12 and count_sense(sj, txs) == 12, f"Junk 5'-T flipped sense: {count_sense(sj, txs)}/{len(sj)}"
+
+        # Case 2: Mixed-strand tailed cDNA (20 sense+polyA, 20 RC(sense+polyA)) -> 12/12 sense!
+        fq_m = os.path.join(td, "mixed_cdna.fq")
+        with open(fq_m, "w") as f:
+            rid = 0
+            for tx in txs:
+                for k in range(40):
+                    s = mut(tx, 0.04) + ("A" * 24)
+                    if k % 2 == 1: s = rc(s)
+                    f.write(f"@m{rid}\n{s}\n+\n{'I'*len(s)}\n"); rid += 1
+        fa_m = os.path.join(td, "mixed_cdna.fa")
+        assemble_denovo(fq_m, fa_m, threads=4, stranded="unstranded")
+        sm = read_fa(fa_m)
+        assert len(sm) == 12 and count_sense(sm, txs) == 12, f"Mixed cDNA failed sense: {count_sense(sm, txs)}/{len(sm)}"
+
+        # Case 3: First-strand antisense cDNA (every read RC(sense+polyA) = poly(T) head) -> 12/12 sense!
+        fq_a = os.path.join(td, "anti_cdna.fq")
+        with open(fq_a, "w") as f:
+            rid = 0
+            for tx in txs:
+                for k in range(40):
+                    s = rc(mut(tx, 0.04) + ("A" * 24))
+                    f.write(f"@a{rid}\n{s}\n+\n{'I'*len(s)}\n"); rid += 1
+        fa_a = os.path.join(td, "anti_cdna.fa")
+        assemble_denovo(fq_a, fa_a, threads=4, stranded="unstranded")
+        sa = read_fa(fa_a)
+        assert len(sa) == 12 and count_sense(sa, txs) == 12, f"Antisense poly(T) cDNA failed sense: {count_sense(sa, txs)}/{len(sa)}"

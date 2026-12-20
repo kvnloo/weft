@@ -117,6 +117,64 @@ static inline void lr_trim_polya(std::string& s) {
     }
 }
 
+// Mirror-symmetric flush poly(A)/poly(T) detection & tail-oriented canonicalization for unstranded mode:
+// Computes 3' poly(A) and 5' poly(T) tail lengths independently before trimming (exact mirror images).
+static inline void lr_trim_and_orient_unstranded(std::string& s, int8_t& tailed_sense, int8_t& orig_sense) {
+    const int n = static_cast<int>(s.size());
+    int ta = 0, tt = 0;
+    if (n >= 40) {
+        int best_sc = 0, cur_sc = 0, trim_hi = n;
+        for (int i = n - 1; i >= 20; --i) {
+            cur_sc += (s[i] == 'A') ? 1 : -5;
+            if (cur_sc > best_sc) { best_sc = cur_sc; trim_hi = i; }
+            if (cur_sc < best_sc - 20) break;
+        }
+        int len_a = n - trim_hi;
+        if (len_a >= 12) {
+            int ac = 0;
+            for (int i = trim_hi; i < n; ++i) if (s[i] == 'A') ++ac;
+            if (ac * 100 >= len_a * 85) ta = len_a;
+        }
+        best_sc = 0; cur_sc = 0;
+        int trim_lo = 0;
+        for (int i = 0; i < n - 20; ++i) {
+            cur_sc += (s[i] == 'T') ? 1 : -5;
+            if (cur_sc > best_sc) { best_sc = cur_sc; trim_lo = i + 1; }
+            if (cur_sc < best_sc - 20) break;
+        }
+        if (trim_lo >= 12) {
+            int tc = 0;
+            for (int i = 0; i < trim_lo; ++i) if (s[i] == 'T') ++tc;
+            if (tc * 100 >= trim_lo * 85) tt = trim_lo;
+        }
+    }
+    if (ta > 0 || tt > 0) {
+        if (tt + ta + 20 <= n) {
+            if (ta > 0) s.resize(static_cast<size_t>(n - ta));
+            if (tt > 0) s.erase(0, static_cast<size_t>(tt));
+        } else {
+            s.clear();
+        }
+    }
+    if (ta > 0 && tt == 0) {
+        tailed_sense = 1;
+        orig_sense = 1;
+    } else if (tt > 0 && ta == 0) {
+        s = lr_revcomp(s);
+        tailed_sense = 1;
+        orig_sense = -1;
+    } else {
+        tailed_sense = 0;
+        std::string r = lr_revcomp(s);
+        if (r < s) {
+            s = std::move(r);
+            orig_sense = -1;
+        } else {
+            orig_sense = 1;
+        }
+    }
+}
+
 // Extract canonical (w, k) minimizers from sequence s (skips pure homopolymers / dinucleotide repeats / N)
 static inline void lr_extract_minimizers(const std::string& s, int k, int w, std::vector<LRMinHit>& out) {
     out.clear();
@@ -575,6 +633,9 @@ struct LRDeNovoIsoform {
     int iso_idx = 0;
     std::string seq;
     double support = 0.0;
+    int64_t t_votes = 0;
+    int64_t o_votes = 0;
+    int64_t n_reads = 0;
 };
 
 static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
@@ -598,15 +659,36 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
     // 1. Normalize DNA (U->T), trim variable terminal polyA/polyT tails, & canonicalize read order
     //    (sorting normalized sequences by (length desc, lex asc) guarantees 100% invariance to input file row order!)
     std::vector<std::string> seqs = std::move(raw_reads);
+    const bool is_unstranded = (stranded_mode == 0 || stranded_mode == 3);
+    std::vector<int8_t> read_tailed(N, 0), read_orig(N, 1);
     #pragma omp parallel for schedule(dynamic, 64)
     for (size_t i = 0; i < N; ++i) {
-        seqs[i] = (stranded_mode == 2) ? lr_revcomp(seqs[i]) : lr_norm_dna(seqs[i]);
-        lr_trim_polya(seqs[i]);
+        if (is_unstranded) {
+            seqs[i] = lr_norm_dna(seqs[i]);
+            lr_trim_and_orient_unstranded(seqs[i], read_tailed[i], read_orig[i]);
+        } else {
+            seqs[i] = (stranded_mode == 2) ? lr_revcomp(seqs[i]) : lr_norm_dna(seqs[i]);
+            lr_trim_polya(seqs[i]);
+        }
     }
-    std::sort(seqs.begin(), seqs.end(), [](const std::string& a, const std::string& b) {
-        if (a.size() != b.size()) return a.size() > b.size();
-        return a < b;
-    });
+    {
+        std::vector<size_t> sidx(N);
+        std::iota(sidx.begin(), sidx.end(), 0);
+        std::sort(sidx.begin(), sidx.end(), [&](size_t a, size_t b) {
+            if (seqs[a].size() != seqs[b].size()) return seqs[a].size() > seqs[b].size();
+            return seqs[a] < seqs[b];
+        });
+        std::vector<std::string> s_sorted(N);
+        std::vector<int8_t> t_sorted(N), o_sorted(N);
+        for (size_t i = 0; i < N; ++i) {
+            s_sorted[i] = std::move(seqs[sidx[i]]);
+            t_sorted[i] = read_tailed[sidx[i]];
+            o_sorted[i] = read_orig[sidx[i]];
+        }
+        seqs = std::move(s_sorted);
+        read_tailed = std::move(t_sorted);
+        read_orig = std::move(o_sorted);
+    }
 
     // Zero-hash error calibration from a uniform Bresenham stride of up to 4,096 reads across canonically sorted `seqs`
     // (guarantees LR k_m and contigs are 100% independent of any Pass-0 hash salt!)
@@ -619,7 +701,7 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
             cal_samp.push_back(seqs[(si * N) / ns_cal]);
         }
         int cal_pairs = 0;
-        double e_b = lr_estimate_depth_free_error(cal_samp, stranded_mode == 3, cal_pairs);
+        double e_b = lr_estimate_depth_free_error(cal_samp, is_unstranded, cal_pairs);
         if (cal_pairs >= 4 && e_b > 0.0) eps_cal = e_b;
     }
 
@@ -786,6 +868,8 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
         auto [r, f] = uf_find(uf_find, i);
         if (f && allow_rc) {
             seqs[i] = lr_revcomp(seqs[i]);
+            read_tailed[i] = static_cast<int8_t>(-read_tailed[i]);
+            read_orig[i] = static_cast<int8_t>(-read_orig[i]);
             lr_extract_minimizers(seqs[i], km, W_MIN, mins[i]);
             if (!mins[i].empty()) {
                 idx_lo[i] = static_cast<int32_t>(mins[i].front().pos);
@@ -902,7 +986,7 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
         }
 
         // Polish each candidate isoform cluster with >= 2 reads
-        struct PolIso { std::string seq; double cnt; std::vector<LRMinHit> m; LRMinMap mm; };
+        struct PolIso { std::string seq; double cnt; int64_t t_votes; int64_t o_votes; int64_t n_reads; std::vector<LRMinHit> m; LRMinMap mm; };
         std::vector<PolIso> polished;
         for (auto& cl : clusters) {
             if (cl.members.size() < 2) continue;
@@ -969,9 +1053,14 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
             if (n_full_span < 2) continue;
             std::string cons = pile.call_consensus();
             if (cons.size() < 150) continue;
+            int64_t cl_tv = 0, cl_ov = 0;
+            for (uint32_t cr : cl.members) { cl_tv += read_tailed[cr]; cl_ov += read_orig[cr]; }
             PolIso pi;
             pi.seq = std::move(cons);
             pi.cnt = static_cast<double>(cl.members.size());
+            pi.t_votes = cl_tv;
+            pi.o_votes = cl_ov;
+            pi.n_reads = static_cast<int64_t>(cl.members.size());
             lr_extract_minimizers(pi.seq, 15, 5, pi.m);
             pi.mm.build(pi.m, static_cast<uint32_t>(pi.seq.size()), 15);
             polished.push_back(std::move(pi));
@@ -1007,6 +1096,9 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
                     }
                     if (no_gap) {
                         ex.cnt += pi.cnt;
+                        ex.t_votes += pi.t_votes;
+                        ex.o_votes += pi.o_votes;
+                        ex.n_reads += pi.n_reads;
                         if (pi.seq.size() > ex.seq.size() && pi.cnt >= 0.5 * ex.cnt) { ex.seq = pi.seq; ex.m = pi.m; ex.mm = pi.mm; }
                         dup = true; break;
                     }
@@ -1027,7 +1119,7 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
             if (iso_k == 0 && (llr - pen) <= locus_gate) continue;
             if (iso_k > 0 && (llr - pen) <= std::log(std::max(static_cast<double>(merged.size()), 2.0) / 0.01)) continue;
             ++iso_k;
-            locus_isos[li].push_back({static_cast<int>(li + 1), iso_k, m.seq, m.cnt});
+            locus_isos[li].push_back({static_cast<int>(li + 1), iso_k, m.seq, m.cnt, m.t_votes, m.o_votes, m.n_reads});
         }
     }
 
@@ -1079,7 +1171,11 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
                 if (std::abs((ch[a + 1].q - ch[a].q) - (ch[a + 1].t - ch[a].t)) > 20) no_gap = false;
             }
             if (no_gap && (qspan >= static_cast<int32_t>(0.85 * tl) || x.support < 0.40 * g.iso.support)) {
+                int64_t sgn = rc_d ? -1 : 1;
                 g.iso.support += x.support;
+                g.iso.t_votes += sgn * x.t_votes;
+                g.iso.o_votes += sgn * x.o_votes;
+                g.iso.n_reads += x.n_reads;
                 absorbed = true;
                 break;
             }
@@ -1099,7 +1195,27 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
     }
     std::vector<LRDeNovoIsoform> out;
     out.reserve(kept.size());
-    for (auto& g : kept) out.push_back(std::move(g.iso));
+    for (auto& g : kept) {
+        if (allow_rc) {
+            // Mirror-symmetric signal-strength strand rule (zero constants):
+            // Tails orient the contig only when |t_votes| * n_reads >= o_votes^2
+            // (so a single spurious 5'-T artifact read never outvotes a sense read majority,
+            // while mixed-strand tailed cDNA and antisense poly(T) cDNA still orient to sense).
+            int64_t n_r = std::max<int64_t>(1, g.iso.n_reads);
+            int64_t at = (g.iso.t_votes < 0) ? -g.iso.t_votes : g.iso.t_votes;
+            int64_t ao = (g.iso.o_votes < 0) ? -g.iso.o_votes : g.iso.o_votes;
+            bool use_tails = (at > 0 && static_cast<__int128>(at) * n_r >= static_cast<__int128>(ao) * ao);
+            if (use_tails) {
+                if (g.iso.t_votes < 0) g.iso.seq = lr_revcomp(g.iso.seq);
+            } else if (g.iso.o_votes < 0) {
+                g.iso.seq = lr_revcomp(g.iso.seq);
+            } else if (g.iso.o_votes == 0) {
+                std::string rc_c = lr_revcomp(g.iso.seq);
+                if (rc_c < g.iso.seq) g.iso.seq = std::move(rc_c);
+            }
+        }
+        out.push_back(std::move(g.iso));
+    }
     return out;
 }
 

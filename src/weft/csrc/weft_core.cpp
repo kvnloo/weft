@@ -2250,12 +2250,17 @@ public:
                 if (qual.size() == seq.size()) {
                     size_t end_q = seq.size();
                     while (end_q > 0 && static_cast<unsigned char>(qual[end_q - 1]) <= static_cast<unsigned char>('#')) --end_q;
-                    if (end_q >= 20 && seq.size() - end_q >= 20) {
+                    size_t beg_q = 0;
+                    while (beg_q < end_q && static_cast<unsigned char>(qual[beg_q]) <= static_cast<unsigned char>('#')) ++beg_q;
+                    if ((seq.size() - end_q >= 20 || beg_q >= 20) && (end_q - beg_q) >= 20) {
                         bool has_hiq = false;
-                        for (size_t qi = 0; qi < end_q; ++qi) {
+                        for (size_t qi = beg_q; qi < end_q; ++qi) {
                             if (static_cast<unsigned char>(qual[qi]) >= static_cast<unsigned char>('+')) { has_hiq = true; break; }
                         }
-                        if (has_hiq) std::fill(seq.begin() + end_q, seq.end(), 'N');
+                        if (has_hiq) {
+                            if (seq.size() - end_q >= 20) std::fill(seq.begin() + end_q, seq.end(), 'N');
+                            if (beg_q >= 20) std::fill(seq.begin(), seq.begin() + beg_q, 'N');
+                        }
                     }
                 }
                 if (!seq.empty()) out.push_back(std::move(seq));
@@ -2466,14 +2471,23 @@ static DeNovoStats run_denovo_pipeline(
     uint64_t len_hist_tot = 0;
     // Order-invariant bottom-K sample used strictly for binary short-vs-noisy-LR routing (not LR k_m calibration)
     std::priority_queue<std::pair<uint64_t, std::string>> seq_kmv;
-    auto seq_content_hash = [](const std::string& s) -> uint64_t {
-        uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
+    auto seq_content_hash = [](const std::string& s, bool canonical_rc) -> uint64_t {
+        uint64_t hf = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
         for (char c : s) {
             int b = base_to_2bit(c);
-            h ^= static_cast<uint64_t>(b + 2);
-            h *= 1099511628211ULL;
+            hf ^= static_cast<uint64_t>(b + 2);
+            hf *= 1099511628211ULL;
         }
-        return splitmix64(h);
+        uint64_t h1 = splitmix64(hf);
+        if (!canonical_rc) return h1;
+        uint64_t hr = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
+        for (size_t i = s.size(); i > 0; --i) {
+            int b = base_to_2bit(s[i - 1]);
+            int br = (b >= 0) ? (3 - b) : -1;
+            hr ^= static_cast<uint64_t>(br + 2);
+            hr *= 1099511628211ULL;
+        }
+        return std::min(h1, splitmix64(hr));
     };
 
     constexpr size_t SUB_BITS = 25;
@@ -2490,12 +2504,16 @@ static DeNovoStats run_denovo_pipeline(
         else ++len_hist_tail[r.size()];
         ++len_hist_tot;
         if (!is_paired) {
-            uint64_t ch = seq_content_hash(r);
-            if (seq_kmv.size() < 4096) {
-                seq_kmv.push({ch, r});
-            } else if (ch < seq_kmv.top().first) {
-                seq_kmv.pop();
-                seq_kmv.push({ch, r});
+            bool is_uns = (stranded_mode == 0 || stranded_mode == 3);
+            uint64_t ch = seq_content_hash(r, is_uns);
+            if (seq_kmv.size() < 4096 || ch < seq_kmv.top().first) {
+                std::string rs = lr_norm_dna(r);
+                if (is_uns) {
+                    std::string rc_s = revcomp_str(rs);
+                    if (rc_s < rs) rs = std::move(rc_s);
+                }
+                if (seq_kmv.size() == 4096) seq_kmv.pop();
+                seq_kmv.push({ch, std::move(rs)});
             }
         }
         uint64_t km = 0;
