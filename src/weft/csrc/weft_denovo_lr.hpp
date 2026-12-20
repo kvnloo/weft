@@ -411,8 +411,14 @@ static inline double lr_estimate_depth_free_error(
             ++out_n_pairs;
         }
     }
-    // Majority staggered dovetails (>50% with >25% mutual overhangs) indicate shotgun fragment tiling -> stay on k-mer engine.
-    if (out_n_pairs < 3 || tot_bp < 300.0 || (n_topo_pairs >= 6 && n_dovetails * 2 > n_topo_pairs)) { out_n_pairs = 0; return 0.0; }
+    // Dispatch to whole-molecule engine only when observed staggered dovetails sit significantly below 0.50
+    // (one-sided binomial z <= -3.0, p < 0.0013), keeping shotgun fragment libraries (read <= ~60% of transcript) on the k-mer engine.
+    if (out_n_pairs < 3 || tot_bp < 300.0) { out_n_pairs = 0; return 0.0; }
+    if (n_topo_pairs >= 6) {
+        double z_dov = (static_cast<double>(n_dovetails) - 0.5 * static_cast<double>(n_topo_pairs))
+                     / (0.5 * std::sqrt(static_cast<double>(n_topo_pairs)));
+        if (z_dov > -3.0) { out_n_pairs = 0; return 0.0; }
+    }
     double d = std::min(0.45, tot_edits / tot_bp);
     // Approximate independent-error inversion: d ~ 2*eps*(1 - eps) => eps ~ (1 - sqrt(1 - 2*d)) / 2
     return 0.5 * (1.0 - std::sqrt(std::max(0.0, 1.0 - 2.0 * d)));

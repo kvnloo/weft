@@ -1,5 +1,5 @@
 {
-  "version": "0.6.0",
+  "version": "0.7.0",
   "hardware": "32-vCPU x86_64 + NVIDIA H100 80GB",
   "incumbent_versions": {
     "StringTie": "3.0.3",
@@ -661,15 +661,15 @@
     "denovo_short_pe": {
       "WEFT": {
         "n_contigs": 49,
-        "ref_tx_recalled_85pct": 31,
+        "ref_tx_recalled_85pct": 30,
         "n_ref_tx": 69,
-        "sens": 44.93,
+        "sens": 43.48,
         "prec": 55.1,
-        "f1": 49.5,
+        "f1": 48.6,
         "chimera_pct": 22.45,
-        "redundancy": 1.58,
-        "sec": 0.63,
-        "peak_ram_mb": 113.8,
+        "redundancy": 1.63,
+        "sec": 0.81,
+        "peak_ram_mb": 298.7,
         "stranded": "reverse"
       },
       "RNA_Bloom_2.0.1": {
@@ -1070,16 +1070,16 @@
     },
     "denovo_short_pe": {
       "WEFT": {
-        "n_contigs": 103,
+        "n_contigs": 102,
         "ref_tx_recalled_85pct": 64,
         "n_ref_tx": 158,
         "sens": 40.51,
-        "prec": 80.58,
-        "f1": 53.91,
-        "chimera_pct": 4.85,
-        "redundancy": 1.61,
-        "sec": 1.61,
-        "peak_ram_mb": 319.8,
+        "prec": 81.4,
+        "f1": 54.09,
+        "chimera_pct": 4.9,
+        "redundancy": 1.59,
+        "sec": 1.18,
+        "peak_ram_mb": 341.2,
         "stranded": "reverse"
       },
       "RNA_Bloom_2.0.1": {
@@ -1186,16 +1186,16 @@
     },
     "denovo_500k_pairs": {
       "WEFT": {
-        "n_contigs": 9754,
-        "ref_tx_recalled_85pct": 1450,
+        "n_contigs": 9752,
+        "ref_tx_recalled_85pct": 1452,
         "n_ref_tx": 7269,
-        "sens": 19.95,
-        "prec": 89.69,
-        "f1": 32.64,
-        "chimera_pct": 4.52,
-        "redundancy": 6.73,
-        "sec": 103.07,
-        "peak_ram_mb": 2009.6,
+        "sens": 19.98,
+        "prec": 89.7,
+        "f1": 32.67,
+        "chimera_pct": 4.53,
+        "redundancy": 6.72,
+        "sec": 22.64,
+        "peak_ram_mb": 1629.0,
         "stranded": "unstranded"
       },
       "RNA_Bloom_2.0.1": {
@@ -1715,6 +1715,16 @@
         "sec": 166.85,
         "peak_ram_mb": 6112.2
       }
+    }
+  },
+  "real_nyctotherus_SRR10314929_denovo": {
+    "dataset": "Nyctotherus ovalis MiSeq 300-bp PE (SRR10314929, 1.73M pairs, ~41% Q<=2 3' tails, untrimmed adapters/TSO/ciliate telomeres)",
+    "WEFT": {
+      "n_transcripts": 27092,
+      "sec": 92.01,
+      "peak_ram_mb": 7884.6,
+      "threads": 32,
+      "stranded": "auto"
     }
   }
 }

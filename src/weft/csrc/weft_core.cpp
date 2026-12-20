@@ -13,6 +13,7 @@
 #include <numeric>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -2102,6 +2103,17 @@ public:
                 if (!readline(seq)) { eof_flag = true; break; }
                 if (!readline(plus)) { eof_flag = true; break; }
                 if (!readline(qual)) { eof_flag = true; break; }
+                if (qual.size() == seq.size()) {
+                    size_t end_q = seq.size();
+                    while (end_q > 0 && static_cast<unsigned char>(qual[end_q - 1]) <= static_cast<unsigned char>('#')) --end_q;
+                    if (end_q >= 20 && seq.size() - end_q >= 20) {
+                        bool has_hiq = false;
+                        for (size_t qi = 0; qi < end_q; ++qi) {
+                            if (static_cast<unsigned char>(qual[qi]) >= static_cast<unsigned char>('+')) { has_hiq = true; break; }
+                        }
+                        if (has_hiq) std::fill(seq.begin() + end_q, seq.end(), 'N');
+                    }
+                }
                 if (!seq.empty()) out.push_back(std::move(seq));
             }
         } else if (is_fasta) {
@@ -2150,12 +2162,16 @@ struct HyperLogLog14 {
 
 struct KmerEntry {
     uint64_t key = UINT64_MAX;
-    uint32_t out_cnt[4] = {0, 0, 0, 0};
     uint32_t total = 0;
+    uint32_t ext_fail = 0;
+    union {
+        uint32_t out_cnt[4];
+        int32_t trans_uid[4];
+    };
     uint8_t out_mask = 0;
     uint8_t in_mask = 0;
     uint8_t vis_mask = 0;
-    int32_t trans_uid[4] = {-1, -1, -1, -1};
+    KmerEntry() : out_cnt{0, 0, 0, 0} {}
 };
 
 class FlatKmerTable {
@@ -2214,6 +2230,38 @@ public:
     }
 };
 
+
+struct ShardedKmerTable {
+    static constexpr size_t N_SHARDS = 64;
+    std::array<FlatKmerTable, N_SHARDS> shards;
+
+    explicit ShardedKmerTable(size_t total_init_cap = 1ULL << 16) {
+        size_t per_s = std::max<size_t>(1ULL << 10, (total_init_cap + N_SHARDS - 1) / N_SHARDS);
+        for (size_t s = 0; s < N_SHARDS; ++s) shards[s] = FlatKmerTable(per_s);
+    }
+
+    static inline size_t shard_of(uint64_t key) {
+        return (splitmix64(key) >> 58) & (N_SHARDS - 1);
+    }
+
+    inline KmerEntry& get_or_insert_in(size_t s, uint64_t key) {
+        return shards[s].get_or_insert(key);
+    }
+    inline KmerEntry* find_mut(uint64_t key) {
+        return shards[shard_of(key)].find_mut(key);
+    }
+    inline const KmerEntry* find(uint64_t key) const {
+        return shards[shard_of(key)].find(key);
+    }
+    void clear_all() {
+        for (size_t s = 0; s < N_SHARDS; ++s) {
+            shards[s].slots.clear();
+            shards[s].slots.shrink_to_fit();
+            shards[s].count = 0;
+        }
+    }
+};
+
 struct DeNovoStats {
     int status = 0;
     int k_used = 0;
@@ -2263,6 +2311,8 @@ static DeNovoStats run_denovo_pipeline(
         return 0;
     };
 
+    auto _t_dn_start = std::chrono::steady_clock::now();
+    auto _t_pass = _t_dn_start;
     // Pass 0 (O(1)-RAM Streaming Calibration): 14-bit HLL + 1/64-subsampled exact solid 21-mer sketch + reservoir read lengths
     HyperLogLog14 hll_raw;
     uint64_t n_bp = 0, n_reads_total = 0;
@@ -2403,7 +2453,28 @@ static DeNovoStats run_denovo_pipeline(
     const uint64_t k_mask = (k == 32) ? UINT64_MAX : ((1ULL << (2 * k)) - 1ULL);
     bool add_rc = (stranded_mode == 0);
 
-    // Pass 1 : Data-Sized Canonical 2-Bit Counting Bloom Filter (1 MB up to 4 GB -> zero saturation at 500M reads!)
+    bool log_prog = (n_reads_total >= 100000ULL);
+    auto log_stage = [&](const char* msg, uint64_t v1 = 0, uint64_t v2 = 0) {
+        if (!log_prog) return;
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - _t_pass).count();
+        double tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - _t_dn_start).count();
+        if (v2 > 0)
+            std::fprintf(stderr, "[weft] %-22s %6.2fs (total %6.2fs) | %llu / %llu\n", msg, dt, tot, (unsigned long long)v1, (unsigned long long)v2);
+        else if (v1 > 0)
+            std::fprintf(stderr, "[weft] %-22s %6.2fs (total %6.2fs) | %llu\n", msg, dt, tot, (unsigned long long)v1);
+        else
+            std::fprintf(stderr, "[weft] %-22s %6.2fs (total %6.2fs)\n", msg, dt, tot);
+        std::fflush(stderr);
+        _t_pass = std::chrono::steady_clock::now();
+    };
+    log_stage("Pass 0 calibration", n_reads_total, static_cast<uint64_t>(k));
+
+    int nt_dn = 1;
+#ifdef _OPENMP
+    nt_dn = std::max(1, omp_get_max_threads());
+#endif
+
+    // Pass 1 : Data-Sized Canonical 2-Bit Counting Bloom Filter (64-slice OpenMP parallel, zero locks!)
     bool use_bloom = (n_bp >= 5000000ULL);
     size_t bloom_bits = 22;
     if (use_bloom) {
@@ -2411,46 +2482,51 @@ static DeNovoStats run_denovo_pipeline(
         while (bloom_bits < 34 && static_cast<double>(1ULL << bloom_bits) < target_slots) ++bloom_bits;
     }
     const size_t bloom_mask = (1ULL << bloom_bits) - 1ULL;
+    const size_t bloom_shift = bloom_bits - 6;  // top 6 bits -> 64 disjoint byte slices!
     std::vector<uint8_t> bloom;
     if (use_bloom) {
         bloom.assign(1ULL << (bloom_bits - 2), 0);
-        int max_t = 1;
-#ifdef _OPENMP
-        max_t = std::max(1, omp_get_max_threads());
-#endif
         int rc1 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
+            std::vector<std::array<std::vector<uint64_t>, 64>> tl_h(nt_dn);
             auto process_vec = [&](const std::vector<std::string>& vec) {
-                if (vec.empty()) return;
-                std::vector<std::vector<uint64_t>> tl_h(max_t);
+                for (size_t b0 = 0; b0 < vec.size(); b0 += 8192) {
+                    size_t b1 = std::min(vec.size(), b0 + 8192);
+                    for (auto& tb : tl_h) for (auto& bv : tb) bv.clear();
 #pragma omp parallel
-                {
-                    int tid = 0;
+                    {
+                        int tid = 0;
 #ifdef _OPENMP
-                    tid = omp_get_thread_num();
+                        tid = omp_get_thread_num();
 #endif
-                    auto& out_h = tl_h[tid];
+                        auto& buckets = tl_h[tid];
 #pragma omp for schedule(static)
-                    for (size_t i = 0; i < vec.size(); ++i) {
-                        const auto& r = vec[i];
-                        uint64_t km = 0; int valid = 0;
-                        for (char c : r) {
-                            int b = base_to_2bit(c);
-                            if (b < 0) { valid = 0; km = 0; continue; }
-                            km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
-                            if (++valid >= k) {
-                                uint64_t ckm = canonical_kmer(km, k);
-                                out_h.push_back(splitmix64(ckm) & bloom_mask);
-                                out_h.push_back(splitmix64(ckm ^ 0x517cc1b727220a95ULL) & bloom_mask);
+                        for (size_t i = b0; i < b1; ++i) {
+                            const auto& r = vec[i];
+                            uint64_t km = 0; int valid = 0;
+                            for (char c : r) {
+                                int b = base_to_2bit(c);
+                                if (b < 0) { valid = 0; km = 0; continue; }
+                                km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
+                                if (++valid >= k) {
+                                    uint64_t ckm = canonical_kmer(km, k);
+                                    uint64_t h1 = splitmix64(ckm) & bloom_mask;
+                                    uint64_t h2 = splitmix64(ckm ^ 0x517cc1b727220a95ULL) & bloom_mask;
+                                    buckets[h1 >> bloom_shift].push_back(h1);
+                                    buckets[h2 >> bloom_shift].push_back(h2);
+                                }
                             }
                         }
                     }
-                }
-                for (const auto& hv : tl_h) {
-                    for (uint64_t h : hv) {
-                        size_t byte_i = h >> 2;
-                        int shift = static_cast<int>((h & 3) * 2);
-                        uint8_t cur = (bloom[byte_i] >> shift) & 3;
-                        if (cur < 3) bloom[byte_i] = static_cast<uint8_t>((bloom[byte_i] & ~(3 << shift)) | ((cur + 1) << shift));
+#pragma omp parallel for schedule(dynamic, 1)
+                    for (int s = 0; s < 64; ++s) {
+                        for (int t = 0; t < nt_dn; ++t) {
+                            for (uint64_t h : tl_h[t][s]) {
+                                size_t byte_i = h >> 2;
+                                int shift = static_cast<int>((h & 3) * 2);
+                                uint8_t cur = (bloom[byte_i] >> shift) & 3;
+                                if (cur < 3) bloom[byte_i] = static_cast<uint8_t>((bloom[byte_i] & ~(3 << shift)) | ((cur + 1) << shift));
+                            }
+                        }
                     }
                 }
             };
@@ -2459,6 +2535,8 @@ static DeNovoStats run_denovo_pipeline(
         });
         if (rc1 != 0) { stats.status = rc1; return stats; }
     }
+    log_stage("Pass 1 Bloom filter", use_bloom ? (1ULL << (bloom_bits - 22)) : 0);
+
     auto bloom_solid = [&](uint64_t km) -> bool {
         if (!use_bloom) return true;
         uint64_t ckm = canonical_kmer(km, k);
@@ -2469,59 +2547,109 @@ static DeNovoStats run_denovo_pipeline(
         return (c1v >= 2 && c2v >= 2);
     };
 
-    // Pass 2: Stream solid k-mers & transitions into FlatKmerTable with saturating uint32_t counters
+    // Pass 2: 64-Shard Lock-Free OpenMP Parallel Solid k-mer & Transition Counter
+    // (1 hash lookup per solid k-mer instead of 2; addition is commutative -> 100% deterministic!)
     size_t init_cap = use_bloom ? std::max<size_t>(1ULL << 18, static_cast<size_t>(g_solid * 2.5)) : (1ULL << 16);
-    FlatKmerTable table(init_cap);
+    ShardedKmerTable table(init_cap);
     uint64_t n_kmer_total_obs = 0, n_kmer_solid_obs = 0;
-    auto insert_read = [&](const std::string& r) {
-        uint64_t km = 0, prev_km = 0;
-        int valid = 0;
-        bool has_prev = false;
-        for (size_t i = 0; i < r.size(); ++i) {
-            int b = base_to_2bit(r[i]);
-            if (b < 0) { valid = 0; km = 0; has_prev = false; continue; }
-            km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
-            ++valid;
-            if (valid >= k) {
-                bool solid_cur = bloom_solid(km);
-                ++n_kmer_total_obs;
-                if (solid_cur) {
-                    ++n_kmer_solid_obs;
-                    auto& e = table.get_or_insert(km);
-                    if (e.total < UINT32_MAX) ++e.total;
-                }
-                if (has_prev && solid_cur) {
-                    auto& ep = table.get_or_insert(prev_km);
-                    if (ep.out_cnt[b] < UINT32_MAX) ++ep.out_cnt[b];
-                }
-                prev_km = km;
-                has_prev = solid_cur;
-            }
-        }
-    };
+    struct KmerObs { uint64_t km; uint8_t out_b; };  // out_b in 0..3 if next k-mer is solid, else 4
+    std::vector<std::array<std::vector<KmerObs>, ShardedKmerTable::N_SHARDS>> tl_obs(nt_dn);
     int rc2 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
-        for (const auto& r : c1) { insert_read(r); if (add_rc) insert_read(revcomp_str(r)); }
-        for (const auto& r : c2) { insert_read(r); if (add_rc) insert_read(revcomp_str(r)); }
+        auto count_vec = [&](const std::vector<std::string>& vec) {
+            for (size_t b0 = 0; b0 < vec.size(); b0 += 8192) {
+                size_t b1 = std::min(vec.size(), b0 + 8192);
+                uint64_t chunk_tot = 0, chunk_sol = 0;
+                for (auto& tb : tl_obs) for (auto& bv : tb) bv.clear();
+#pragma omp parallel reduction(+:chunk_tot, chunk_sol)
+                {
+                    int tid = 0;
+#ifdef _OPENMP
+                    tid = omp_get_thread_num();
+#endif
+                    auto& buckets = tl_obs[tid];
+                    auto scan_one = [&](const std::string& r) {
+                        uint64_t km = 0, prev_km = 0;
+                        int valid = 0;
+                        bool has_prev = false;
+                        for (size_t i = 0; i < r.size(); ++i) {
+                            int b = base_to_2bit(r[i]);
+                            if (b < 0) {
+                                if (has_prev) { buckets[ShardedKmerTable::shard_of(prev_km)].push_back({prev_km, 5u}); has_prev = false; }
+                                valid = 0; km = 0; continue;
+                            }
+                            km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
+                            if (++valid >= k) {
+                                bool solid_cur = bloom_solid(km);
+                                ++chunk_tot;
+                                if (solid_cur) ++chunk_sol;
+                                if (has_prev) {
+                                    buckets[ShardedKmerTable::shard_of(prev_km)].push_back({prev_km, solid_cur ? static_cast<uint8_t>(b) : uint8_t(4)});
+                                }
+                                prev_km = km;
+                                has_prev = solid_cur;
+                            }
+                        }
+                        if (has_prev) buckets[ShardedKmerTable::shard_of(prev_km)].push_back({prev_km, 5u});
+                    };
+#pragma omp for schedule(static)
+                    for (size_t i = b0; i < b1; ++i) {
+                        scan_one(vec[i]);
+                        if (add_rc) scan_one(revcomp_str(vec[i]));
+                    }
+                }
+                n_kmer_total_obs += chunk_tot;
+                n_kmer_solid_obs += chunk_sol;
+#pragma omp parallel for schedule(dynamic, 1)
+                for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+                    for (int t = 0; t < nt_dn; ++t) {
+                        for (const auto& ob : tl_obs[t][s]) {
+                            auto& e = table.get_or_insert_in(s, ob.km);
+                            if (e.total < UINT32_MAX) ++e.total;
+                            if (ob.out_b < 4 && e.out_cnt[ob.out_b] < UINT32_MAX) ++e.out_cnt[ob.out_b];
+                            if (ob.out_b == 4 && e.ext_fail < UINT32_MAX) ++e.ext_fail;
+                        }
+                    }
+                }
+            }
+        };
+        count_vec(c1);
+        count_vec(c2);
     });
+    tl_obs.clear();
+    tl_obs.shrink_to_fit();
     if (rc2 != 0) { stats.status = rc2; return stats; }
     bloom.clear();
     bloom.shrink_to_fit();
 
-    uint64_t err_num = 0, err_den = 0;
-    for (const auto& e : table.slots) {
-        if (e.key == UINT64_MAX || e.total < 20) continue;
-        uint32_t mx = 0, sm = 0;
-        for (int b = 0; b < 4; ++b) { mx = std::max(mx, e.out_cnt[b]); sm += e.out_cnt[b]; }
-        if (sm >= 20) {
-            err_den += sm;
-            for (int b = 0; b < 4; ++b) if (e.out_cnt[b] < mx && e.out_cnt[b] * 10 < sm) err_num += e.out_cnt[b];
+    uint64_t total_kmer_entries = 0;
+    for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) total_kmer_entries += table.shards[s].count;
+    log_stage("Pass 2 k-mer table", total_kmer_entries);
+
+    // Pass 2b: OpenMP-parallel error calibration & branch/tip pruning across all 64 shards
+    uint64_t err_num = 0, err_den = 0, n_solid_dist = 0;
+    int n_branch_tests_raw = 0;
+#pragma omp parallel for reduction(+:err_num, err_den, n_solid_dist, n_branch_tests_raw) schedule(dynamic, 1)
+    for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+        for (const auto& e : table.shards[s].slots) {
+            if (e.key == UINT64_MAX) continue;
+            if (e.total >= 2) ++n_solid_dist;
+            int nb_s = 0;
+            uint32_t mx = 0, sm = 0;
+            for (int b = 0; b < 4; ++b) {
+                if (e.out_cnt[b] >= 2) ++nb_s;
+                mx = std::max(mx, e.out_cnt[b]);
+                sm += e.out_cnt[b];
+            }
+            if (nb_s >= 2) ++n_branch_tests_raw;
+            if (e.total >= 20 && sm + e.ext_fail >= 20) {
+                err_den += sm + e.ext_fail;
+                err_num += e.ext_fail;
+                for (int b = 0; b < 4; ++b) if (e.out_cnt[b] < mx && e.out_cnt[b] * 10 < sm) err_num += e.out_cnt[b];
+            }
         }
     }
     double eps_hat = (err_den >= 500) ? std::max(0.002, std::min(0.10, static_cast<double>(err_num) / static_cast<double>(err_den))) : 0.005;
-    if (use_bloom && n_kmer_total_obs >= 10000 && n_kmer_solid_obs < n_kmer_total_obs) {
-        uint64_t n_solid_dist = 0;
-        for (const auto& e : table.slots) if (e.key != UINT64_MAX && e.total >= 2) ++n_solid_dist;
-        // Poisson truncated-mean singleton correction: E[C|C>=2] = mu*(1-e^-mu)/(1-(1+mu)*e^-mu); applied once solid depth >= 3
+    if (err_den < 500 && use_bloom && n_kmer_total_obs >= 10000 && n_kmer_solid_obs < n_kmer_total_obs) {
         double r_mean = (n_solid_dist > 0) ? (static_cast<double>(n_kmer_solid_obs) / static_cast<double>(n_solid_dist)) : 0.0;
         if (n_solid_dist >= 100 && r_mean >= 3.0) {
             double mu = std::max(0.5, r_mean);
@@ -2532,89 +2660,92 @@ static DeNovoStats run_denovo_pipeline(
             }
             double p_true_solid = std::max(0.1, 1.0 - std::exp(-mu));
             double p_solid = static_cast<double>(n_kmer_solid_obs) / static_cast<double>(n_kmer_total_obs);
-            double eps_spec = 1.0 - std::pow(std::max(1e-6, std::min(1.0, p_solid / p_true_solid)), 1.0 / static_cast<double>(k));
-            eps_hat = std::max(eps_hat, std::max(0.002, std::min(0.10, eps_spec)));
+            double p_errfree_k = std::max(1e-6, std::min(1.0, p_solid / p_true_solid));
+            double eps_s = 1.0 - std::pow(p_errfree_k, 1.0 / static_cast<double>(k));
+            eps_hat = std::max(eps_hat, std::min(0.10, eps_s));
         }
     }
     stats.eps_hat = eps_hat;
+    int n_branch_tests = std::max(1, n_branch_tests_raw);
 
-    int n_branch_tests = 0;
-    for (const auto& e : table.slots) {
-        if (e.key == UINT64_MAX) continue;
-        int deg = 0;
-        for (int b = 0; b < 4; ++b) if (e.out_cnt[b] >= 2) ++deg;
-        if (deg >= 2) ++n_branch_tests;
-    }
-    n_branch_tests = std::max(n_branch_tests, 1);
-
-    for (auto& e : table.slots) {
-        if (e.key == UINT64_MAX) continue;
-        uint32_t sm = 0, top_c = 0;
-        int top_b = -1;
-        for (int b = 0; b < 4; ++b) {
-            if (e.out_cnt[b] >= 2) { sm += e.out_cnt[b]; if (e.out_cnt[b] > top_c) { top_c = e.out_cnt[b]; top_b = b; } }
-        }
-        if (top_b < 0 || sm < 2) continue;
-        uint8_t om = 0;
-        for (int b = 0; b < 4; ++b) {
-            if (e.out_cnt[b] < 2) continue;
-            uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
-            const auto* en = table.find(nxt);
-            if (!en || en->total < 2) continue;
-            if (b == top_b || local_channel_mdl_branch_test(
-                    static_cast<double>(e.out_cnt[b]), static_cast<double>(e.out_cnt[top_b] + e.out_cnt[b]),
-                    eps_hat, 0.05, 4, n_branch_tests)) {
-                om |= static_cast<uint8_t>(1 << b);
-            }
-        }
-        e.out_mask = om;
-    }
-
-    for (const auto& e : table.slots) {
-        if (e.key == UINT64_MAX || e.out_mask == 0) continue;
-        int first_b = static_cast<int>((e.key >> (2 * (k - 1))) & 3ULL);
-        for (int b = 0; b < 4; ++b) {
-            if (e.out_mask & (1 << b)) {
-                uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
-                auto* en = table.find_mut(nxt);
-                if (en) en->in_mask |= static_cast<uint8_t>(1 << first_b);
-            }
-        }
-    }
-
-    {
-        std::unordered_map<uint64_t, std::array<uint32_t, 4>> in_cnt_map;
-        for (const auto& e : table.slots) {
-            if (e.key == UINT64_MAX || e.out_mask == 0) continue;
-            int first_b = static_cast<int>((e.key >> (2 * (k - 1))) & 3ULL);
+    // Parallel out_mask computation
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+        for (auto& e : table.shards[s].slots) {
+            if (e.key == UINT64_MAX || e.total < 2) continue;
+            uint32_t top_c = 0; int top_b = -1;
+            for (int b = 0; b < 4; ++b) if (e.out_cnt[b] > top_c) { top_c = e.out_cnt[b]; top_b = b; }
+            if (top_b < 0 || top_c < 2) continue;
+            uint8_t om = 0;
             for (int b = 0; b < 4; ++b) {
-                if (!(e.out_mask & (1 << b))) continue;
+                if (e.out_cnt[b] < 2) continue;
                 uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
                 const auto* en = table.find(nxt);
-                if (en && (en->in_mask & (en->in_mask - 1))) in_cnt_map[nxt][first_b] += e.out_cnt[b];
+                if (!en || en->total < 2) continue;
+                if (b == top_b || local_channel_mdl_branch_test(
+                        static_cast<double>(e.out_cnt[b]), static_cast<double>(e.out_cnt[top_b] + e.out_cnt[b]),
+                        eps_hat, 0.05, 4, n_branch_tests)) {
+                    om |= static_cast<uint8_t>(1 << b);
+                }
+            }
+            e.out_mask = om;
+        }
+    }
+
+    // Low-RAM parallel in_mask & incoming branch pruning (direct 4-predecessor lookup -> zero O(E) intermediate buffers!):
+    {
+        struct KillEdge { uint64_t prev_km; uint8_t b; };
+        std::vector<std::array<std::vector<KillEdge>, ShardedKmerTable::N_SHARDS>> kill_bkt(ShardedKmerTable::N_SHARDS);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+            for (auto& e : table.shards[s].slots) {
+                if (e.key == UINT64_MAX || e.total < 2) continue;
+                uint8_t last_b = static_cast<uint8_t>(e.key & 3ULL);
+                uint8_t im = 0;
+                uint32_t ic[4] = {0, 0, 0, 0};
+                for (int fb = 0; fb < 4; ++fb) {
+                    uint64_t prev_km = (static_cast<uint64_t>(fb) << (2 * (k - 1))) | (e.key >> 2);
+                    const auto* ep = table.find(prev_km);
+                    if (ep && (ep->out_mask & (1 << last_b))) {
+                        im |= static_cast<uint8_t>(1 << fb);
+                        ic[fb] = ep->out_cnt[last_b];
+                    }
+                }
+                if (im & (im - 1)) {
+                    uint32_t top_in = std::max(std::max(ic[0], ic[1]), std::max(ic[2], ic[3]));
+                    for (int fb = 0; fb < 4; ++fb) {
+                        if (!(im & (1 << fb))) continue;
+                        if (ic[fb] < top_in && !local_channel_mdl_branch_test(
+                                static_cast<double>(ic[fb]), static_cast<double>(top_in + ic[fb]),
+                                eps_hat, 0.05, 4, n_branch_tests)) {
+                            im &= static_cast<uint8_t>(~(1 << fb));
+                            uint64_t prev_km = (static_cast<uint64_t>(fb) << (2 * (k - 1))) | (e.key >> 2);
+                            kill_bkt[s][ShardedKmerTable::shard_of(prev_km)].push_back({prev_km, last_b});
+                        }
+                    }
+                }
+                e.in_mask = im;
             }
         }
-        for (auto& e : table.slots) {
-            if (e.key == UINT64_MAX || e.out_mask == 0) continue;
-            int fb = static_cast<int>((e.key >> (2 * (k - 1))) & 3ULL);
-            for (int b = 0; b < 4; ++b) {
-                if (!(e.out_mask & (1 << b))) continue;
-                uint64_t nxt = ((e.key << 2) | static_cast<uint64_t>(b)) & k_mask;
-                auto it = in_cnt_map.find(nxt);
-                if (it == in_cnt_map.end()) continue;
-                const auto& ic = it->second;
-                uint32_t top_in = 0;
-                for (int j = 0; j < 4; ++j) top_in = std::max(top_in, ic[j]);
-                if (ic[fb] < top_in && !local_channel_mdl_branch_test(
-                        static_cast<double>(ic[fb]), static_cast<double>(top_in + ic[fb]),
-                        eps_hat, 0.05, 4, n_branch_tests)) {
-                    e.out_mask &= static_cast<uint8_t>(~(1 << b));
-                    auto* en = table.find_mut(nxt);
-                    if (en) en->in_mask &= static_cast<uint8_t>(~(1 << fb));
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+            for (size_t src = 0; src < ShardedKmerTable::N_SHARDS; ++src) {
+                for (const auto& ke : kill_bkt[src][s]) {
+                    auto* ep = table.shards[s].find_mut(ke.prev_km);
+                    if (ep) ep->out_mask &= static_cast<uint8_t>(~(1 << ke.b));
                 }
             }
         }
     }
+    // Union handoff: out_cnt[4] is never read after Pass 2b -> initialize trans_uid[4] = -1 for Pass 3!
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+        for (auto& e : table.shards[s].slots) {
+            if (e.key == UINT64_MAX) continue;
+            e.trans_uid[0] = e.trans_uid[1] = e.trans_uid[2] = e.trans_uid[3] = -1;
+        }
+    }
+    log_stage("Pass 2b branch pruning");
 
     auto popcnt4 = [](uint8_t m) -> int {
         static const int lut[16] = {0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4};
@@ -2659,24 +2790,60 @@ static DeNovoStats run_denovo_pipeline(
         unitig_end_km.push_back(cur);
     };
 
-    for (size_t i = 0; i < table.slots.size(); ++i) {
-        const auto& e = table.slots[i];
-        if (e.key == UINT64_MAX || e.out_mask == 0) continue;
-        if (!(popcnt4(e.in_mask) == 1 && popcnt4(e.out_mask) == 1)) {
+    for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+        for (size_t i = 0; i < table.shards[s].slots.size(); ++i) {
+            const auto& e = table.shards[s].slots[i];
+            if (e.key == UINT64_MAX || e.out_mask == 0) continue;
+            if (!(popcnt4(e.in_mask) == 1 && popcnt4(e.out_mask) == 1)) {
+                for (int b = 0; b < 4; ++b)
+                    if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) trace_unitig(e.key, b);
+            }
+        }
+    }
+    for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+        for (size_t i = 0; i < table.shards[s].slots.size(); ++i) {
+            const auto& e = table.shards[s].slots[i];
+            if (e.key == UINT64_MAX || e.out_mask == 0) continue;
             for (int b = 0; b < 4; ++b)
                 if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) trace_unitig(e.key, b);
         }
     }
-    for (size_t i = 0; i < table.slots.size(); ++i) {
-        const auto& e = table.slots[i];
-        if (e.key == UINT64_MAX || e.out_mask == 0) continue;
-        for (int b = 0; b < 4; ++b)
-            if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) trace_unitig(e.key, b);
-    }
 
     int n_u = static_cast<int>(unitig_seqs.size());
     stats.n_unitigs = n_u;
+    log_stage("Pass 3 unitig compact", static_cast<uint64_t>(n_u));
     if (n_u == 0) { std::ofstream ofs(out_fasta_path); return stats; }
+    // Canonicalize unitig IDs by (start_km, end_km, seq) so DAG topology, cycle-breaking, and output FASTA are
+    // 100% invariant to hash-table capacity, shard partitioning, thread count, and input FASTQ read order!
+    {
+        std::vector<int> u_perm(n_u);
+        std::iota(u_perm.begin(), u_perm.end(), 0);
+        std::sort(u_perm.begin(), u_perm.end(), [&](int a, int b) {
+            if (unitig_start_km[a] != unitig_start_km[b]) return unitig_start_km[a] < unitig_start_km[b];
+            if (unitig_end_km[a] != unitig_end_km[b]) return unitig_end_km[a] < unitig_end_km[b];
+            return unitig_seqs[a] < unitig_seqs[b];
+        });
+        std::vector<int> old_to_new(n_u);
+        std::vector<std::string> n_seqs(n_u);
+        std::vector<uint64_t> n_sk(n_u), n_ek(n_u);
+        for (int ni = 0; ni < n_u; ++ni) {
+            int oi = u_perm[ni];
+            old_to_new[oi] = ni;
+            n_seqs[ni] = std::move(unitig_seqs[oi]);
+            n_sk[ni] = unitig_start_km[oi];
+            n_ek[ni] = unitig_end_km[oi];
+        }
+        unitig_seqs = std::move(n_seqs);
+        unitig_start_km = std::move(n_sk);
+        unitig_end_km = std::move(n_ek);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+            for (auto& e : table.shards[s].slots) {
+                if (e.key == UINT64_MAX) continue;
+                for (int b = 0; b < 4; ++b) if (e.trans_uid[b] >= 0) e.trans_uid[b] = old_to_new[e.trans_uid[b]];
+            }
+        }
+    }
 
     std::unordered_map<uint64_t, std::vector<int>> starts_at;
     starts_at.reserve(static_cast<size_t>(n_u) * 2);
@@ -2694,7 +2861,7 @@ static DeNovoStats run_denovo_pipeline(
         }
     }
 
-    // Streamed Read-Anchored Gap Bridge Contraction (>= 2 independent reads)
+    // Pass 4: OpenMP-Parallel Streamed Read-Anchored Gap Bridge & PE-Link Contraction (>= 2 independent reads)
     {
         int n_u0 = n_u;
         std::vector<int> u_in_deg(n_u0, 0), u_out_deg(n_u0, 0);
@@ -2705,34 +2872,7 @@ static DeNovoStats run_denovo_pipeline(
         struct BridgeRec { int cnt = 0; std::string seq; };
         std::map<std::pair<int, int>, BridgeRec> gap_bridges;
         std::map<std::pair<int, int>, int> pe_links;
-        auto scan_gap_read = [&](const std::string& r) {
-            if (static_cast<int>(r.size()) < k + 2) return;
-            uint64_t km = 0; int valid = 0, last_u = -1, last_pos = -1;
-            for (size_t i = 0; i < r.size(); ++i) {
-                int b = base_to_2bit(r[i]);
-                if (b < 0) { valid = 0; km = 0; last_u = -1; continue; }
-                if (valid >= k) {
-                    const auto* e = table.find(km);
-                    if (e && e->trans_uid[b] >= 0) {
-                        int uid = e->trans_uid[b], cur_pos = static_cast<int>(i);
-                        if (last_u >= 0 && uid != last_u && u_out_deg[last_u] == 0 && u_in_deg[uid] == 0) {
-                            int gap = cur_pos - last_pos;
-                            if (gap >= 2 && gap <= k + 45) {
-                                int s_pos = last_pos - k;
-                                if (s_pos >= 0 && cur_pos <= static_cast<int>(r.size())) {
-                                    auto& br = gap_bridges[{last_u, uid}];
-                                    br.cnt += 1;
-                                    if (br.seq.empty()) br.seq = r.substr(s_pos, cur_pos - s_pos);
-                                }
-                            }
-                        }
-                        last_u = uid; last_pos = cur_pos;
-                    }
-                }
-                km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
-                ++valid;
-            }
-        };
+
         auto uid_edge = [&](const std::string& r, bool want_last) -> int {
             uint64_t km = 0; int valid = 0, found = -1;
             for (size_t i = 0; i < r.size(); ++i) {
@@ -2747,30 +2887,79 @@ static DeNovoStats run_denovo_pipeline(
             }
             return found;
         };
+
         int rc_g = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
-            if (!is_paired) {
-                for (const auto& s : c1) { scan_gap_read(s); if (add_rc) scan_gap_read(revcomp_str(s)); }
-                return;
-            }
-            for (size_t i = 0; i < c1.size(); ++i) {
-                scan_gap_read(c1[i]);
-                scan_gap_read(c2[i]);
-                const std::string& a = (stranded_mode == 2) ? c2[i] : c1[i];
-                const std::string& b = (stranded_mode == 2) ? c1[i] : c2[i];
-                int u1 = uid_edge(a, true), u2 = uid_edge(b, false);
-                bool added_fwd = (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0);
-                if (added_fwd) pe_links[{u1, u2}] += 1;
-                if (add_rc) {
-                    std::string ra = revcomp_str(a);
-                    std::string rb = revcomp_str(b);
-                    scan_gap_read(ra);
-                    scan_gap_read(rb);
-                    int r1 = uid_edge(rb, true), r2 = uid_edge(ra, false);
-                    if (r1 >= 0 && r2 >= 0 && r1 != r2 && u_out_deg[r1] == 0 && u_in_deg[r2] == 0 &&
-                        (!added_fwd || r1 != u1 || r2 != u2)) {
-                        pe_links[{r1, r2}] += 1;
+            std::vector<std::map<std::pair<int, int>, BridgeRec>> tl_gaps(nt_dn);
+            std::vector<std::map<std::pair<int, int>, int>> tl_pe(nt_dn);
+#pragma omp parallel
+            {
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                auto& lg = tl_gaps[tid];
+                auto& lp = tl_pe[tid];
+                auto scan_gap = [&](const std::string& r) {
+                    if (static_cast<int>(r.size()) < k + 2) return;
+                    uint64_t km = 0; int valid = 0, last_u = -1, last_pos = -1;
+                    for (size_t i = 0; i < r.size(); ++i) {
+                        int b = base_to_2bit(r[i]);
+                        if (b < 0) { valid = 0; km = 0; last_u = -1; continue; }
+                        if (valid >= k) {
+                            const auto* e = table.find(km);
+                            if (e && e->trans_uid[b] >= 0) {
+                                int uid = e->trans_uid[b], cur_pos = static_cast<int>(i);
+                                if (last_u >= 0 && uid != last_u && u_out_deg[last_u] == 0 && u_in_deg[uid] == 0) {
+                                    int gap = cur_pos - last_pos;
+                                    if (gap >= 2 && gap <= k + 45) {
+                                        int s_pos = last_pos - k;
+                                        if (s_pos >= 0 && cur_pos <= static_cast<int>(r.size())) {
+                                            auto& br = lg[{last_u, uid}];
+                                            br.cnt += 1;
+                                            std::string cand_s = r.substr(s_pos, cur_pos - s_pos); if (br.seq.empty() || cand_s < br.seq) br.seq = std::move(cand_s);
+                                        }
+                                    }
+                                }
+                                last_u = uid; last_pos = cur_pos;
+                            }
+                        }
+                        km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
+                        ++valid;
+                    }
+                };
+#pragma omp for schedule(static)
+                for (size_t i = 0; i < c1.size(); ++i) {
+                    if (!is_paired) {
+                        scan_gap(c1[i]);
+                        if (add_rc) scan_gap(revcomp_str(c1[i]));
+                    } else {
+                        scan_gap(c1[i]);
+                        scan_gap(c2[i]);
+                        const std::string& a = (stranded_mode == 2) ? c2[i] : c1[i];
+                        const std::string& b = (stranded_mode == 2) ? c1[i] : c2[i];
+                        int u1 = uid_edge(a, true), u2 = uid_edge(b, false);
+                        bool added_fwd = (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0);
+                        if (added_fwd) lp[{u1, u2}] += 1;
+                        if (add_rc) {
+                            std::string ra = revcomp_str(a);
+                            std::string rb = revcomp_str(b);
+                            scan_gap(ra);
+                            scan_gap(rb);
+                            int r1 = uid_edge(rb, true), r2 = uid_edge(ra, false);
+                            if (r1 >= 0 && r2 >= 0 && r1 != r2 && u_out_deg[r1] == 0 && u_in_deg[r2] == 0 && (!added_fwd || r1 != u1 || r2 != u2)) {
+                                lp[{r1, r2}] += 1;
+                            }
+                        }
                     }
                 }
+            }
+            for (int t = 0; t < nt_dn; ++t) {
+                for (auto& kv : tl_gaps[t]) {
+                    auto& dst = gap_bridges[kv.first];
+                    dst.cnt += kv.second.cnt;
+                    if (!kv.second.seq.empty() && (dst.seq.empty() || kv.second.seq < dst.seq)) dst.seq = std::move(kv.second.seq);
+                }
+                for (const auto& kv : tl_pe[t]) pe_links[kv.first] += kv.second;
             }
         });
         if (rc_g != 0) { stats.status = rc_g; return stats; }
@@ -2817,13 +3006,17 @@ static DeNovoStats run_denovo_pipeline(
             }
         }
         if (any_merged) {
-            for (auto& e : table.slots) {
-                if (e.key == UINT64_MAX) continue;
-                for (int b = 0; b < 4; ++b) if (e.trans_uid[b] >= 0) e.trans_uid[b] = resolve_u(e.trans_uid[b]);
+#pragma omp parallel for schedule(dynamic, 1)
+            for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
+                for (auto& e : table.shards[s].slots) {
+                    if (e.key == UINT64_MAX) continue;
+                    for (int b = 0; b < 4; ++b) if (e.trans_uid[b] >= 0) e.trans_uid[b] = resolve_u(e.trans_uid[b]);
+                }
             }
             for (int u = 0; u < n_u0; ++u) for (int& v : u_adj[u]) v = resolve_u(v);
         }
     }
+    log_stage("Pass 4 gap-bridge scan");
 
     std::unordered_map<int, int> root_to_loc;
     std::vector<std::vector<int>> loc_unitigs;
@@ -2837,6 +3030,88 @@ static DeNovoStats run_denovo_pipeline(
         u_to_loc[u] = lid;
         loc_unitigs[lid].push_back(u);
     }
+
+    // Work-bounded repeat-hub decomposition for intractable hairballs (> 4,096 unitigs, e.g. shared adapters/TSO/telomeres):
+    // Solves single- and multi-member gene-family loci up to 4,096 unitigs intact; only decomposes gigantic repeat hairballs
+    // where exact full-space EM would stall, preserving long hub unitigs (>= 150 bp) as candidate loci rather than dropping them.
+    constexpr size_t kMaxExactLocusUnitigs = 4096;
+    {
+        std::vector<std::vector<int>> split_loci;
+        split_loci.reserve(loc_unitigs.size());
+        for (auto& us : loc_unitigs) {
+            if (us.size() <= kMaxExactLocusUnitigs) {
+                split_loci.push_back(std::move(us));
+                continue;
+            }
+            std::unordered_map<int, int> loc_idx;
+            loc_idx.reserve(us.size() * 2);
+            for (size_t i = 0; i < us.size(); ++i) loc_idx[us[i]] = static_cast<int>(i);
+            const int m = static_cast<int>(us.size());
+            std::vector<int> ind(m, 0), outd(m, 0);
+            for (int i = 0; i < m; ++i)
+                for (int v : u_adj[us[i]]) { auto it = loc_idx.find(v); if (it != loc_idx.end()) { ++outd[i]; ++ind[it->second]; } }
+            std::vector<uint8_t> is_hub(m, 0);
+            for (int i = 0; i < m; ++i)
+                if ((ind[i] >= 2 && outd[i] >= 2) || ind[i] >= 3 || outd[i] >= 3) is_hub[i] = 1;
+            std::vector<int> luf(m);
+            std::iota(luf.begin(), luf.end(), 0);
+            auto lfind = [&](int x) { while (luf[x] != x) { luf[x] = luf[luf[x]]; x = luf[x]; } return x; };
+            for (int i = 0; i < m; ++i) {
+                if (is_hub[i]) { u_adj[us[i]].clear(); continue; }
+                std::vector<int> kept_e;
+                for (int v : u_adj[us[i]]) {
+                    auto it = loc_idx.find(v);
+                    if (it != loc_idx.end() && !is_hub[it->second]) {
+                        kept_e.push_back(v);
+                        int a = lfind(i), b = lfind(it->second);
+                        if (a != b) luf[a] = b;
+                    }
+                }
+                u_adj[us[i]] = std::move(kept_e);
+            }
+            std::map<int, std::vector<int>> sub_c;
+            for (int i = 0; i < m; ++i) {
+                if (!is_hub[i]) sub_c[lfind(i)].push_back(us[i]);
+                else if (unitig_seqs[us[i]].size() >= 150) split_loci.push_back({us[i]});
+            }
+            for (auto& kv : sub_c) {
+                if (kv.second.size() <= kMaxExactLocusUnitigs) {
+                    split_loci.push_back(std::move(kv.second));
+                } else {
+                    const auto& su = kv.second;
+                    std::unordered_map<int, int> si;
+                    for (size_t i = 0; i < su.size(); ++i) si[su[i]] = static_cast<int>(i);
+                    const int sm = static_cast<int>(su.size());
+                    std::vector<int> sind(sm, 0), soutd(sm, 0);
+                    for (int i = 0; i < sm; ++i)
+                        for (int v : u_adj[su[i]]) { auto it = si.find(v); if (it != si.end()) { ++soutd[i]; ++sind[it->second]; } }
+                    std::vector<int> suf(sm); std::iota(suf.begin(), suf.end(), 0);
+                    auto sfind = [&](int x) { while (suf[x] != x) { suf[x] = suf[suf[x]]; x = suf[x]; } return x; };
+                    for (int i = 0; i < sm; ++i) {
+                        if (sind[i] + soutd[i] >= 3) { u_adj[su[i]].clear(); continue; }
+                        std::vector<int> ke;
+                        for (int v : u_adj[su[i]]) {
+                            auto it = si.find(v);
+                            if (it != si.end() && sind[it->second] + soutd[it->second] < 3) {
+                                ke.push_back(v);
+                                int a = sfind(i), b = sfind(it->second);
+                                if (a != b) suf[a] = b;
+                            }
+                        }
+                        u_adj[su[i]] = std::move(ke);
+                    }
+                    std::map<int, std::vector<int>> sub2;
+                    for (int i = 0; i < sm; ++i) sub2[sfind(i)].push_back(su[i]);
+                    for (auto& kv2 : sub2) split_loci.push_back(std::move(kv2.second));
+                }
+            }
+        }
+        loc_unitigs = std::move(split_loci);
+        std::fill(u_to_loc.begin(), u_to_loc.end(), -1);
+        for (size_t lid = 0; lid < loc_unitigs.size(); ++lid)
+            for (int u : loc_unitigs[lid]) u_to_loc[u] = static_cast<int>(lid);
+    }
+
     int n_loci = static_cast<int>(loc_unitigs.size());
     stats.n_loci = n_loci;
 
@@ -2852,27 +3127,61 @@ static DeNovoStats run_denovo_pipeline(
         using HeapItem = std::pair<int, int>;
         std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
         for (int u : us) pq.push({indeg[u], u});
-        std::vector<int> topo;
-        topo.reserve(m);
-        std::unordered_set<int> seen;
-        seen.reserve(static_cast<size_t>(m) * 2);
-        while (!pq.empty() && static_cast<int>(topo.size()) < m) {
-            auto [deg_u, u] = pq.top(); pq.pop();
-            if (seen.count(u)) continue;
-            seen.insert(u);
-            topo.push_back(u);
+        std::vector<int> order;
+        order.reserve(m);
+        std::unordered_set<int> placed;
+        placed.reserve(static_cast<size_t>(m) * 2);
+        while (static_cast<int>(order.size()) < m && !pq.empty()) {
+            auto [d, u] = pq.top(); pq.pop();
+            (void)d;
+            if (placed.count(u)) continue;
+            placed.insert(u);
+            order.push_back(u);
             for (int v : u_adj[u]) {
-                auto it = indeg.find(v);
-                if (it != indeg.end() && !seen.count(v)) {
-                    it->second = std::max(0, it->second - 1);
-                    pq.push({it->second, v});
+                if (indeg.count(v) && !placed.count(v)) {
+                    --indeg[v];
+                    pq.push({indeg[v], v});
                 }
             }
         }
-        SegmentDAG& d = loc_dags[lid];
-        d.n_nodes = m; d.lengths.resize(m); d.edges.resize(m); d.in_edges.resize(m);
-        d.is_start.assign(m, 0); d.is_end.assign(m, 0); d.node_seqs.resize(m);
-        d.eps_hat = eps_hat; d.phi_disp = 0.05; d.alpha_fwer = 0.01; d.k_overlap = k; d.med_read_len_bp = static_cast<double>(med_len);
+        for (int u : us) if (!placed.count(u)) order.push_back(u);
+        for (int idx = 0; idx < m; ++idx) u_to_local[order[idx]] = idx;
+        SegmentDAG& dag = loc_dags[lid];
+        dag.n_nodes = m;
+        dag.k_overlap = k;
+        dag.lengths.resize(m);
+        dag.node_seqs.resize(m);
+        dag.edges.assign(m, {});
+        dag.in_edges.assign(m, {});
+        dag.is_start.assign(m, 0);
+        dag.is_end.assign(m, 0);
+        dag.eps_hat = eps_hat;
+        dag.phi_disp = 0.05;
+        dag.alpha_fwer = 0.01;
+        dag.med_read_len_bp = static_cast<double>(med_len);
+        double loc_bp = 0.0;
+        for (int idx = 0; idx < m; ++idx) {
+            dag.node_seqs[idx] = unitig_seqs[order[idx]];
+            double el = std::max(1.0, static_cast<double>(dag.node_seqs[idx].size()) - static_cast<double>(k));
+            dag.lengths[idx] = el;
+            loc_bp += el;
+        }
+        dag.locus_len_bp = std::max(100.0, loc_bp);
+        for (int idx = 0; idx < m; ++idx) {
+            int u = order[idx];
+            for (int v : u_adj[u]) {
+                int vl = u_to_local[v];
+                if (vl > idx && u_to_loc[v] == lid) { dag.edges[idx].push_back(vl); dag.in_edges[vl].push_back(idx); }
+            }
+            std::sort(dag.edges[idx].begin(), dag.edges[idx].end());
+            dag.edges[idx].erase(std::unique(dag.edges[idx].begin(), dag.edges[idx].end()), dag.edges[idx].end());
+        }
+        for (int idx = 0; idx < m; ++idx) {
+            std::sort(dag.in_edges[idx].begin(), dag.in_edges[idx].end());
+            dag.in_edges[idx].erase(std::unique(dag.in_edges[idx].begin(), dag.in_edges[idx].end()), dag.in_edges[idx].end());
+            if (dag.in_edges[idx].empty()) dag.is_start[idx] = 1;
+            if (dag.edges[idx].empty()) dag.is_end[idx] = 1;
+        }
         {
             ChannelModel cm0;
             size_t k_off = static_cast<size_t>(std::max(0, k - 1));
@@ -2883,47 +3192,20 @@ static DeNovoStats run_denovo_pipeline(
                 for (int b = 0; b < B; ++b) {
                     size_t idx_l = std::min(len_res.size() - 1, static_cast<size_t>(((b + 0.5) / B) * len_res.size()));
                     size_t eff_l = (len_res[idx_l] > k_off + 1) ? (len_res[idx_l] - k_off) : 1;
-                    mb[std::max<size_t>(1, eff_l)] += 1.0 / B;
+                    mb[eff_l] += 1.0 / B;
                 }
                 for (const auto& kv : mb) cm0.bins.push_back({static_cast<double>(kv.first), kv.second});
-            } else {
-                cm0.bins.push_back({std::max(15.0, cm0.read_bp), 1.0});
             }
-            d.ch_models.push_back(std::move(cm0));
-        }
-        double loc_bp = 0.0;
-        for (int i = 0; i < m; ++i) {
-            int u = topo[i];
-            u_to_local[u] = i;
-            d.node_seqs[i] = unitig_seqs[u];
-            d.lengths[i] = static_cast<double>(std::max<int>(1, static_cast<int>(unitig_seqs[u].size()) - k));
-            loc_bp += d.lengths[i];
-        }
-        d.locus_len_bp = std::max(loc_bp, 100.0);
-        for (int i = 0; i < m; ++i) {
-            int u = topo[i];
-            for (int v : u_adj[u]) {
-                int j = u_to_local[v];
-                if (j > i && u_to_loc[v] == lid) {
-                    if (std::find(d.edges[i].begin(), d.edges[i].end(), j) == d.edges[i].end()) {
-                        d.edges[i].push_back(j);
-                        d.in_edges[j].push_back(i);
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < m; ++i) {
-            std::sort(d.edges[i].begin(), d.edges[i].end());
-            std::sort(d.in_edges[i].begin(), d.in_edges[i].end());
-            if (d.in_edges[i].empty()) d.is_start[i] = 1;
-            if (d.edges[i].empty()) d.is_end[i] = 1;
+            if (cm0.bins.empty()) cm0.bins.push_back({std::max(15.0, cm0.read_bp), 1.0});
+            dag.ch_models.push_back(std::move(cm0));
         }
     }
 
     using MeuKey = std::tuple<std::vector<int>, std::vector<int>, uint8_t>;
     std::vector<std::map<MeuKey, double>> loc_agg_meus(n_loci);
     auto thread_one = [&](const std::string& r, int& out_lid, std::vector<int>& out_path) {
-        out_lid = -1; out_path.clear();
+        out_lid = -1;
+        out_path.clear();
         if (static_cast<int>(r.size()) < k + 1) return;
         uint64_t km = 0; int valid = 0;
         for (size_t i = 0; i < r.size(); ++i) {
@@ -2932,12 +3214,17 @@ static DeNovoStats run_denovo_pipeline(
             if (valid >= k) {
                 const auto* e = table.find(km);
                 if (e && e->trans_uid[b] >= 0) {
-                    int uid = e->trans_uid[b], lid = u_to_loc[uid], local_id = u_to_local[uid];
-                    if (lid >= 0 && local_id >= 0) {
-                        if (out_lid < 0) { out_lid = lid; out_path.push_back(local_id); }
-                        else if (lid == out_lid && out_path.back() != local_id && local_id > out_path.back()) {
-                            const auto& outs = loc_dags[lid].edges[out_path.back()];
-                            if (std::binary_search(outs.begin(), outs.end(), local_id)) out_path.push_back(local_id);
+                    int uid = e->trans_uid[b];
+                    int lid = u_to_loc[uid];
+                    int loc_v = u_to_local[uid];
+                    if (lid >= 0 && loc_v >= 0) {
+                        if (out_lid < 0) out_lid = lid;
+                        if (lid == out_lid) {
+                            if (out_path.empty()) out_path.push_back(loc_v);
+                            else if (loc_v != out_path.back()) {
+                                const auto& adj = loc_dags[out_lid].edges[out_path.back()];
+                                if (std::binary_search(adj.begin(), adj.end(), loc_v)) out_path.push_back(loc_v);
+                            }
                         }
                     }
                 }
@@ -2947,13 +3234,9 @@ static DeNovoStats run_denovo_pipeline(
         }
     };
 
-    int max_t = 1;
-#ifdef _OPENMP
-    max_t = std::max(1, omp_get_max_threads());
-#endif
     int rc5 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
         size_t n_c = c1.size();
-        std::vector<std::vector<std::pair<int, MeuKey>>> tl_keys(max_t);
+        std::vector<std::vector<std::pair<int, MeuKey>>> tl_keys(nt_dn);
 #pragma omp parallel
         {
             int tid = 0;
@@ -3006,9 +3289,9 @@ static DeNovoStats run_denovo_pipeline(
             for (auto& kv : lbuf) loc_agg_meus[kv.first][kv.second] += 1.0;
     });
     if (rc5 != 0) { stats.status = rc5; return stats; }
+    log_stage("Pass 5 thread MEUs", static_cast<uint64_t>(n_loci));
 
-    table.slots.clear();
-    table.slots.shrink_to_fit();
+    table.clear_all();
 
     std::vector<std::vector<MEU>> loc_meus(n_loci);
     int n_loci_surviving = 0;
@@ -3139,6 +3422,7 @@ static DeNovoStats run_denovo_pipeline(
             << "\n" << seq << "\n";
     }
     stats.n_transcripts = tx_id;
+    log_stage("Pass 6 solve & write", static_cast<uint64_t>(tx_id));
     return stats;
 }
 

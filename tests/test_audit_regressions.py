@@ -2425,3 +2425,167 @@ def test_v060_shared_30bp_terminal_adapters_do_not_merge_unrelated_genes():
                     rid += 1
         res = assemble_denovo(fq, os.path.join(td, "ad30.fa"), threads=4, stranded="forward")
         assert res.n_transcripts == 25, f"30-bp adapters merged genes: got {res.n_transcripts}/25"
+
+
+def test_v070_short_read_denovo_byte_identical_under_shuffle_and_threads():
+    """64-shard parallel short-read de novo + canonical unitig ordering produces byte-identical FASTA
+    when paired-end FASTQ read order is randomly shuffled and thread count varies (1 vs 8 threads)."""
+    rng = np.random.default_rng(707)
+    txs = ["".join(rng.choice(list("ACGT"), size=600)) for _ in range(8)]
+    # Add an alternative isoform sharing exons with tx[0]
+    txs.append(txs[0][:250] + txs[0][350:])
+    pairs = []
+    rid = 0
+    for t in txs:
+        for _ in range(120):
+            s0 = int(rng.integers(0, len(t) - 220))
+            r1 = t[s0:s0 + 100]
+            rc_tbl = str.maketrans("ACGT", "TGCA")
+            r2 = t[s0 + 120:s0 + 220].translate(rc_tbl)[::-1]
+            pairs.append((f"@p{rid}/1\n{r1}\n+\n{'I'*100}\n", f"@p{rid}/2\n{r2}\n+\n{'I'*100}\n"))
+            rid += 1
+    with tempfile.TemporaryDirectory() as td:
+        f1a, f2a = os.path.join(td, "a1.fq"), os.path.join(td, "a2.fq")
+        f1b, f2b = os.path.join(td, "b1.fq"), os.path.join(td, "b2.fq")
+        with open(f1a, "w") as o1, open(f2a, "w") as o2:
+            for a, b in pairs:
+                o1.write(a); o2.write(b)
+        perm = rng.permutation(len(pairs))
+        with open(f1b, "w") as o1, open(f2b, "w") as o2:
+            for i in perm:
+                o1.write(pairs[i][0]); o2.write(pairs[i][1])
+        oa, ob = os.path.join(td, "a.fa"), os.path.join(td, "b.fa")
+        ra = assemble_denovo(f1a, oa, r2_paths=f2a, threads=8, stranded="forward")
+        rb_res = assemble_denovo(f1b, ob, r2_paths=f2b, threads=1, stranded="forward")
+        assert ra.n_transcripts >= 8 and ra.n_transcripts == rb_res.n_transcripts
+        assert open(oa, "rb").read() == open(ob, "rb").read(), "Short-read de novo depended on row order or thread count!"
+
+
+def test_v070_placeholder_qualities_rta_q2_tails_and_gene_family_intact():
+    """Placeholder all-'#'/all-'!' FASTQs assemble cleanly, genuine Illumina RTA >=20bp 3' Q<=2 tails
+    mask without R1/R2 desync, and an N=180 multi-member gene family (>512 unitigs) solves intact."""
+    rng = np.random.default_rng(708)
+    rc_tbl = str.maketrans("ACGT", "TGCA")
+    with tempfile.TemporaryDirectory() as td:
+        # (a) Placeholder all-'#' and all-'!' FASTQs must NOT be erased
+        txs = ["".join(rng.choice(list("ACGT"), size=500)) for _ in range(15)]
+        for qch in ("#", "!"):
+            f1, f2 = os.path.join(td, f"ph1_{ord(qch)}.fq"), os.path.join(td, f"ph2_{ord(qch)}.fq")
+            with open(f1, "w") as o1, open(f2, "w") as o2:
+                rid = 0
+                for t in txs:
+                    for _ in range(35):
+                        p = int(rng.integers(0, 260))
+                        r1 = t[p:p + 100]
+                        r2 = t[p + 120:p + 220].translate(rc_tbl)[::-1]
+                        o1.write(f"@p{rid}/1\n{r1}\n+\n{qch*100}\n")
+                        o2.write(f"@p{rid}/2\n{r2}\n+\n{qch*100}\n")
+                        rid += 1
+            rp = assemble_denovo(f1, os.path.join(td, f"ph_{ord(qch)}.fa"), r2_paths=f2, threads=4, stranded="forward")
+            assert rp.n_transcripts == 15, f"Placeholder '{qch}' FASTQ erased: {rp}"
+
+        # (b) Genuine Illumina RTA 3' Q<=2 ('#') tails (with high-Q prefix) + all-'#' R1 mate sync
+        f1q, f2q = os.path.join(td, "rta1.fq"), os.path.join(td, "rta2.fq")
+        with open(f1q, "w") as o1, open(f2q, "w") as o2:
+            rid = 0
+            for t in txs:
+                for _ in range(35):
+                    p = int(rng.integers(0, 260))
+                    r1 = t[p:p + 100] + "".join(rng.choice(list("AC"), size=50))
+                    r2 = t[p + 120:p + 220].translate(rc_tbl)[::-1] + "".join(rng.choice(list("GT"), size=50))
+                    o1.write(f"@q{rid}/1\n{r1}\n+\n{'I'*100 + '#'*50}\n")
+                    o2.write(f"@q{rid}/2\n{r2}\n+\n{'I'*100 + '#'*50}\n")
+                    rid += 1
+            o1.write(f"@q{rid}/1\n" + "A" * 150 + "\n+\n" + "#" * 150 + "\n")
+            o2.write(f"@q{rid}/2\n" + txs[0][:150] + "\n+\n" + "I" * 150 + "\n")
+        rq = assemble_denovo(f1q, os.path.join(td, "rta.fa"), r2_paths=f2q, threads=4, stranded="forward")
+        assert rq.n_transcripts == 15, f"RTA Q<=2 tail masking failed: {rq}"
+
+        # (c) N=180 transcripts sharing one 300-bp element (>512 unitigs) stay intact (not shredded to 0)
+        rep300 = "".join(rng.choice(list("ACGT"), size=300))
+        f1f, f2f = os.path.join(td, "fam1.fq"), os.path.join(td, "fam2.fq")
+        with open(f1f, "w") as o1, open(f2f, "w") as o2:
+            rid = 0
+            for _ in range(180):
+                t = "".join(rng.choice(list("ACGT"), size=380)) + rep300 + "".join(rng.choice(list("ACGT"), size=380))
+                for _ in range(100):
+                    ins = int(rng.integers(200, 500))
+                    p = int(rng.integers(0, len(t) - ins))
+                    r1 = t[p:p + 100]
+                    r2 = t[p + ins - 100:p + ins].translate(rc_tbl)[::-1]
+                    o1.write(f"@f{rid}/1\n{r1}\n+\n{'I'*100}\n")
+                    o2.write(f"@f{rid}/2\n{r2}\n+\n{'I'*100}\n")
+                    rid += 1
+        ofa_f = os.path.join(td, "fam.fa")
+        rfam = assemble_denovo(f1f, ofa_f, r2_paths=f2f, threads=8, stranded="forward")
+        lens_f = [len(l.strip()) for l in open(ofa_f) if l.strip() and not l.startswith(">")]
+        n_full = sum(1 for x in lens_f if x >= 900)
+        assert rfam.n_unitigs > 512 and n_full >= 120, f"N=180 >512-unitig gene family shredded: u={rfam.n_unitigs} full={n_full}"
+
+
+def test_v070_long_shotgun_500_to_1000bp_and_low_cov_background_continuity():
+    """Single-end 500-1000 bp shotgun fragments at 2-3% error remain on the k-mer engine under the
+    p0=0.50 binomial dovetail test, and eps_hat stays smooth without a 5% background cliff."""
+    rng = np.random.default_rng(709)
+
+    def sub(seq, rate):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < rate else c for c in seq)
+
+    with tempfile.TemporaryDirectory() as td:
+        for rlen, tlen, err in [(500, 1000, 0.03), (800, 1500, 0.03), (800, 2400, 0.03), (700, 1500, 0.02), (1000, 2000, 0.02)]:
+            fq = os.path.join(td, f"sg_{rlen}_{tlen}.fq")
+            with open(fq, "w") as f:
+                rid = 0
+                for _ in range(15):
+                    t = "".join(rng.choice(list("ACGT"), size=tlen))
+                    n_r = int(round(30 * tlen / rlen))
+                    for _ in range(n_r):
+                        p = int(rng.integers(0, tlen - rlen + 1))
+                        s = sub(t[p:p + rlen], err)
+                        f.write(f"@s{rid}\n{s}\n+\n{'I'*rlen}\n")
+                        rid += 1
+            rsg = assemble_denovo(fq, os.path.join(td, f"sg_{rlen}_{tlen}.fa"), threads=4, stranded="forward")
+            assert rsg.k_used >= 19 and rsg.n_transcripts >= 10, f"Shotgun {rlen}bp/{tlen}bp misrouted: {rsg}"
+
+        # Low-coverage 1x background continuity across 5% boundary (no 0.05 gate jump!)
+        base_txs = ["".join(rng.choice(list("ACGT"), size=700)) for _ in range(10)]
+        for bg_n in (40000, 80000):
+            fq_bg = os.path.join(td, f"bg_{bg_n}.fq")
+            with open(fq_bg, "w") as f:
+                rid = 0
+                for t in base_txs:
+                    t_alt = t[:250] + t[370:]
+                    for seq_i, nr in [(t, 200), (t_alt, 30)]:
+                        for _ in range(nr):
+                            p = int(rng.integers(0, len(seq_i) - 100))
+                            f.write(f"@e{rid}\n{seq_i[p:p + 100]}\n+\n{'I'*100}\n")
+                            rid += 1
+                for _ in range(bg_n):
+                    s = "".join(rng.choice(list("ACGT"), size=100))
+                    f.write(f"@b{rid}\n{s}\n+\n{'I'*100}\n")
+                    rid += 1
+            rbg = assemble_denovo(fq_bg, os.path.join(td, f"bg_{bg_n}.fa"), threads=8, stranded="forward")
+            assert rbg.eps_hat <= 0.005 and rbg.n_transcripts >= 16, f"Low-cov background cliff at bg={bg_n}: {rbg}"
+
+
+def test_v070_ext_fail_error_estimator_blocks_accurate_longread_false_branches():
+    """Counting non-solid extensions off >=20x k-mers accurately measures 1.3% per-base error at 40x
+    (preventing false error branches on accurate long reads while staying immune to 1x background)."""
+    rng = np.random.default_rng(713)
+
+    def sub(seq, rate):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < rate else c for c in seq)
+
+    txs = ["".join(rng.choice(list("ACGT"), size=900)) for _ in range(40)]
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "acc_lr.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for t in txs:
+                for _ in range(40):
+                    s = sub(t, 0.013)
+                    f.write(f"@a{rid}\n{s}\n+\n{'I'*len(s)}\n")
+                    rid += 1
+        res = assemble_denovo(fq, os.path.join(td, "acc_lr.fa"), threads=8, stranded="forward")
+        assert res.eps_hat >= 0.009, f"Expected ext_fail eps_hat >= 0.009 at true 1.3% error, got {res.eps_hat}"
+        assert res.n_transcripts == 40, f"Expected exact 40/40 transcripts (0 false error branches), got {res.n_transcripts}"
