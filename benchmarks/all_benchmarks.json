@@ -1718,6 +1718,189 @@
         "sec": 248.98,
         "peak_ram_mb": 6663.4,
         "isoform_exact": "0/69"
+      },
+      "real_minion_100k_prefix_SRR12961088": {
+        "v0.7.0": {
+          "n_contigs": 14,
+          "ref_tx_recalled_85pct": 5,
+          "n_ref_tx": 69,
+          "sens": 7.25,
+          "prec": 35.71,
+          "f1": 12.05,
+          "chimera_pct": 21.43,
+          "sec": 29.93,
+          "sec_runs": [
+            32.13,
+            30.56,
+            27.09
+          ],
+          "peak_ram_mb": 878.7,
+          "peak_ram_runs": [
+            906.1,
+            865.1,
+            864.9
+          ],
+          "k_used": 11
+        },
+        "v0.8.0": {
+          "n_contigs": 20,
+          "ref_tx_recalled_85pct": 4,
+          "n_ref_tx": 69,
+          "sens": 5.8,
+          "prec": 20.0,
+          "f1": 8.99,
+          "chimera_pct": 0.0,
+          "sec": 30.22,
+          "peak_ram_mb": 1025.7,
+          "k_used": 12
+        },
+        "n_contigs": 20,
+        "ref_tx_recalled_85pct": 4,
+        "n_ref_tx": 69,
+        "sens": 5.8,
+        "prec": 20.0,
+        "f1": 8.99,
+        "chimera_pct": 0.0,
+        "sec": 30.22,
+        "peak_ram_mb": 1025.7
+      }
+    },
+    "minion_depth_ladder_v070_vs_v080": {
+      "25K_raw": {
+        "v0.7.0": {
+          "k": 12,
+          "f1": 8.25,
+          "prec": 80.0,
+          "sens": 4.3,
+          "chimera_pct": 0.0,
+          "sec": 7.72,
+          "peak_ram_mb": 363.3
+        },
+        "v0.8.0": {
+          "k": 13,
+          "f1": 8.0,
+          "prec": 50.0,
+          "sens": 4.3,
+          "chimera_pct": 16.67,
+          "sec": 9.74,
+          "peak_ram_mb": 429.4
+        }
+      },
+      "50K_raw": {
+        "v0.7.0": {
+          "k": 12,
+          "f1": 9.69,
+          "prec": 29.4,
+          "sens": 5.8,
+          "chimera_pct": 23.53,
+          "sec": 15.18,
+          "peak_ram_mb": 620.2
+        },
+        "v0.8.0": {
+          "k": 12,
+          "f1": 10.26,
+          "prec": 44.4,
+          "sens": 5.8,
+          "chimera_pct": 0.0,
+          "sec": 14.55,
+          "peak_ram_mb": 640.8
+        }
+      },
+      "100K_raw": {
+        "v0.7.0": {
+          "k": 11,
+          "f1": 12.05,
+          "prec": 35.7,
+          "sens": 7.2,
+          "chimera_pct": 21.43,
+          "sec": 29.93,
+          "peak_ram_mb": 878.7
+        },
+        "v0.8.0": {
+          "k": 12,
+          "f1": 8.99,
+          "prec": 20.0,
+          "sens": 5.8,
+          "chimera_pct": 0.0,
+          "sec": 30.22,
+          "peak_ram_mb": 1025.7
+        }
+      },
+      "200K_raw": {
+        "v0.7.0": {
+          "k": 13,
+          "f1": 9.49,
+          "prec": 8.9,
+          "sens": 10.1,
+          "chimera_pct": 18.81,
+          "sec": 55.78,
+          "peak_ram_mb": 1802.3
+        },
+        "v0.8.0": {
+          "k": 13,
+          "f1": 13.33,
+          "prec": 19.4,
+          "sens": 10.1,
+          "chimera_pct": 2.78,
+          "sec": 99.81,
+          "peak_ram_mb": 1854.3
+        }
+      },
+      "400K_raw": {
+        "v0.7.0": {
+          "k": 13,
+          "f1": 12.99,
+          "prec": 12.9,
+          "sens": 13.0,
+          "chimera_pct": 25.29,
+          "sec": 111.31,
+          "peak_ram_mb": 3255.9
+        },
+        "v0.8.0": {
+          "k": 13,
+          "f1": 13.91,
+          "prec": 11.0,
+          "sens": 18.8,
+          "chimera_pct": 3.15,
+          "sec": 134.29,
+          "peak_ram_mb": 3552.3
+        }
+      },
+      "50K_stratified": {
+        "v0.7.0": {
+          "f1": 25.78,
+          "prec": 24.2,
+          "sens": 27.5,
+          "chimera_pct": 5.05,
+          "sec": 12.87,
+          "peak_ram_mb": 802.0
+        },
+        "v0.8.0": {
+          "f1": 28.09,
+          "prec": 30.4,
+          "sens": 26.1,
+          "chimera_pct": 0.0,
+          "sec": 15.94,
+          "peak_ram_mb": 841.9
+        }
+      },
+      "838K_full": {
+        "v0.7.0": {
+          "f1": 8.5,
+          "prec": 5.8,
+          "sens": 15.9,
+          "chimera_pct": 30.18,
+          "sec": 218.58,
+          "peak_ram_mb": 6199.7
+        },
+        "v0.8.0": {
+          "f1": 21.72,
+          "prec": 14.1,
+          "sens": 47.8,
+          "chimera_pct": 0.41,
+          "sec": 248.98,
+          "peak_ram_mb": 6663.4
+        }
       }
     }
   },
