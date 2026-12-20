@@ -537,6 +537,7 @@ struct LibraryCalibration {
     int pe_mode = 3;
     double bg_density_per_bp = 0.0;
     double phi_lib = 0.05;
+    double ret_intron_null = 0.05;
     double med_read_len_bp = 150.0;
     double p90_read_len_bp = 150.0;
     double med_long_read_len_bp = 0.0;
@@ -862,9 +863,10 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             if (ib - ia < 20) continue;
             double cov_s = seg_full[idx];
             if (cov_s < 2.0) continue;
-            bool keep_all = local_channel_mdl_branch_test(cov_s, cov_s + skip_w, 0.05, std::max(phi_disp, 0.05), 2, std::max(n_raw, 1));
+            double ret_null = cal.ret_intron_null;
+            bool keep_all = local_channel_mdl_branch_test(cov_s, cov_s + skip_w, ret_null, std::max(phi_disp, 0.05), 2, std::max(n_raw, 1));
             bool keep_lr = (any_long_in_comp && seg_full_long[idx] >= 2.0 &&
-                            local_channel_mdl_branch_test(seg_full_long[idx], seg_full_long[idx] + skip_w_long[idx], 0.05, std::max(phi_disp, 0.05), 2, std::max(n_raw, 1)));
+                            local_channel_mdl_branch_test(seg_full_long[idx], seg_full_long[idx] + skip_w_long[idx], ret_null, std::max(phi_disp, 0.05), 2, std::max(n_raw, 1)));
             if (!keep_all && !keep_lr) continue;
             kept.push_back({ia, ib});
         } else if (seg_ov[idx] >= 1.0) {
@@ -1834,19 +1836,55 @@ static int run_ref_bam_pipeline(
     // Pass 1: O(1)-RAM streaming library calibration + coordinate-sorted check
     LibraryCalibration cal;
     uint64_t se_f = 0, se_r = 0, pe_f = 0, pe_r = 0;
-    uint64_t total_reads_p1 = 0, total_unspliced_p1 = 0;
-    std::vector<int32_t> len_res;
-    len_res.reserve(16384);
+    uint64_t total_unspliced_p1 = 0;
+    // Exact zero-RNG O(1)-per-read length histogram (replaces reservoir sampling completely; 0% seed flip!)
+    struct ExactLenHist {
+        std::vector<uint64_t> fast;
+        std::map<int32_t, uint64_t> tail;
+        uint64_t total = 0;
+        ExactLenHist() : fast(8192, 0) {}
+        void add(int32_t v) {
+            if (v < 0) v = 0;
+            if (v < 8192) ++fast[static_cast<size_t>(v)];
+            else ++tail[v];
+            ++total;
+        }
+        int32_t quantile(double q, int32_t min_v = 0) const {
+            if (total == 0) return 150;
+            uint64_t tot_f = total;
+            if (min_v > 0) {
+                tot_f = 0;
+                for (int32_t i = min_v; i < 8192; ++i) tot_f += fast[static_cast<size_t>(i)];
+                for (const auto& kv : tail) if (kv.first >= min_v) tot_f += kv.second;
+                if (tot_f == 0) return 0;
+            }
+            uint64_t target = std::min<uint64_t>(tot_f - 1, static_cast<uint64_t>(q * static_cast<double>(tot_f)));
+            uint64_t acc = 0;
+            for (int32_t i = std::max<int32_t>(0, min_v); i < 8192; ++i) {
+                uint64_t c = fast[static_cast<size_t>(i)];
+                if (c == 0) continue;
+                acc += c;
+                if (acc > target) return i;
+            }
+            for (const auto& kv : tail) {
+                if (kv.first < min_v) continue;
+                acc += kv.second;
+                if (acc > target) return kv.first;
+            }
+            return 150;
+        }
+    };
+    ExactLenHist len_hist;
     size_t n_bams_cap = std::min<size_t>(bam_paths.size(), 127);
-    std::vector<std::vector<int32_t>> se_len_res(n_bams_cap), pe_len_res(n_bams_cap);
-    std::vector<uint64_t> se_cnt_p1(n_bams_cap, 0), pe_cnt_p1(n_bams_cap, 0);
-    uint64_t rng_p1 = 0x9e3779b97f4a7c15ULL;
+    std::vector<ExactLenHist> se_len_hist(n_bams_cap), pe_len_hist(n_bams_cap);
     uint64_t est_loci_cnt = 0;
     bool any_bam_unsorted = false;
 
     std::unordered_map<int32_t, std::map<std::pair<int32_t, int32_t>, int>> sampled_juncs;
     size_t total_sampled_juncs = 0;
 
+    std::vector<std::pair<double, double>> p1_iv_us;  // (u_base_depth, s_spliced)
+    double p1_err_num = 0.0, p1_err_den = 0.0;
     for (size_t bi = 0; bi < bam_paths.size(); ++bi) {
         StreamingBamReader sr;
         int rc = 0;
@@ -1902,14 +1940,49 @@ static int run_ref_bam_pipeline(
             }
         };
         auto flush_chrom_bins = [&]() { ensure_chrom_bins(-1); };
+        std::map<std::pair<int32_t, int32_t>, int32_t> p1_iv_sp;
+        std::vector<std::pair<int32_t, int32_t>> p1_ex_spans;
+        auto flush_p1_pre = [&]() {
+            if (!p1_iv_sp.empty() && p1_iv_us.size() < 32768) {
+                std::sort(p1_ex_spans.begin(), p1_ex_spans.end());
+                std::vector<int32_t> pref_max_e(p1_ex_spans.size(), 0);
+                int32_t cur_me = -1;
+                for (size_t i = 0; i < p1_ex_spans.size(); ++i) {
+                    cur_me = std::max(cur_me, p1_ex_spans[i].second);
+                    pref_max_e[i] = cur_me;
+                }
+                for (const auto& kv : p1_iv_sp) {
+                    if (kv.second < 2) continue;
+                    int32_t is = kv.first.first, ie = kv.first.second;
+                    int32_t ilen = ie - is;
+                    if (ilen < 20) continue;
+                    auto it_hi = std::lower_bound(p1_ex_spans.begin(), p1_ex_spans.end(), std::make_pair(ie, int32_t(-1)));
+                    double ov_bp = 0.0;
+                    for (size_t idx = static_cast<size_t>(it_hi - p1_ex_spans.begin()); idx > 0; --idx) {
+                        if (pref_max_e[idx - 1] <= is) break;
+                        const auto& ex = p1_ex_spans[idx - 1];
+                        int32_t ov = std::min(ie, ex.second) - std::max(is, ex.first);
+                        if (ov > 0) ov_bp += static_cast<double>(ov);
+                    }
+                    double u_depth = ov_bp / static_cast<double>(ilen);
+                    // Only genuine majority-spliced introns (excludes 2-read aligner deletions inside high-depth exons)
+                    if (u_depth < static_cast<double>(kv.second)) {
+                        p1_iv_us.push_back({u_depth, static_cast<double>(kv.second)});
+                        if (p1_iv_us.size() >= 32768) break;
+                    }
+                }
+            }
+            p1_iv_sp.clear();
+            p1_ex_spans.clear();
+        };
 
         while (sr.next_read(rec, bam_l2g[bi], umi_tag, cb_tag, nullptr, nullptr)) {
-            ++total_reads_p1;
             if (rec.ref_id < prev_cid || (rec.ref_id == prev_cid && rec.start < prev_start)) {
                 any_bam_unsorted = true;
             }
             if (rec.ref_id != prev_cid || rec.start > cur_bundle_e + 50) {
                 if (cur_bundle_cnt >= 2) ++est_loci_cnt;
+                flush_p1_pre();
                 cur_bundle_e = rec.end;
                 cur_bundle_cnt = 1;
             } else {
@@ -1920,30 +1993,19 @@ static int run_ref_bam_pipeline(
             prev_start = rec.start;
 
             int32_t abp = 0;
-            for (const auto& ex : rec.exons) abp += (ex.second - ex.first);
-            if (len_res.size() < 16384) len_res.push_back(abp);
-            else {
-                rng_p1 = rng_p1 * 6364136223846793005ULL + 1442695040888963407ULL;
-                uint64_t j = rng_p1 % total_reads_p1;
-                if (j < 16384) len_res[static_cast<size_t>(j)] = abp;
+            for (const auto& ex : rec.exons) {
+                abp += (ex.second - ex.first);
+                if (ex.second - ex.first >= 16) p1_ex_spans.push_back(ex);
             }
+            if (abp > 0) { p1_err_num += static_cast<double>(rec.err_rate) * static_cast<double>(abp); p1_err_den += static_cast<double>(abp); }
+            for (const auto& iv : rec.introns)
+                if (iv.second - iv.first >= 20) ++p1_iv_sp[iv];
+            len_hist.add(abp);
             if (bi < n_bams_cap) {
-                ++se_cnt_p1[bi];
-                if (se_len_res[bi].size() < 8192) se_len_res[bi].push_back(abp);
-                else {
-                    rng_p1 = rng_p1 * 6364136223846793005ULL + 1442695040888963407ULL;
-                    uint64_t j = rng_p1 % se_cnt_p1[bi];
-                    if (j < 8192) se_len_res[bi][static_cast<size_t>(j)] = abp;
-                }
+                se_len_hist[bi].add(abp);
                 if (rec.introns.empty() && ((rec.flag & 0x1u) != 0) && ((rec.flag & 0x8u) == 0) &&
                     rec.next_ref_id == rec.ref_id && rec.tlen >= abp && rec.tlen <= 2000) {
-                    ++pe_cnt_p1[bi];
-                    if (pe_len_res[bi].size() < 8192) pe_len_res[bi].push_back(rec.tlen);
-                    else {
-                        rng_p1 = rng_p1 * 6364136223846793005ULL + 1442695040888963407ULL;
-                        uint64_t j = rng_p1 % pe_cnt_p1[bi];
-                        if (j < 8192) pe_len_res[bi][static_cast<size_t>(j)] = rec.tlen;
-                    }
+                    pe_len_hist[bi].add(rec.tlen);
                 }
             }
 
@@ -2002,6 +2064,7 @@ static int run_ref_bam_pipeline(
             }
         }
         if (cur_bundle_cnt >= 2) ++est_loci_cnt;
+        flush_p1_pre();
         flush_chrom_bins();
         if (sr.err_code != 0) return sr.err_code;
     }
@@ -2028,23 +2091,19 @@ static int run_ref_bam_pipeline(
         cal.bins_minus_by_chrom.clear();
     }
 
-    if (!len_res.empty()) {
-        std::sort(len_res.begin(), len_res.end());
-        cal.med_read_len_bp = static_cast<double>(len_res[len_res.size() / 2]);
-        cal.p90_read_len_bp = static_cast<double>(len_res[(len_res.size() * 9) / 10]);
+    if (len_hist.total > 0) {
+        cal.med_read_len_bp = static_cast<double>(len_hist.quantile(0.5));
+        cal.p90_read_len_bp = static_cast<double>(len_hist.quantile(0.9));
         cal.has_long_reads = (cal.p90_read_len_bp >= 250.0);
-        std::vector<int32_t> lr_lens;
-        for (int32_t lv : len_res) if (lv >= 250) lr_lens.push_back(lv);
-        if (!lr_lens.empty()) cal.med_long_read_len_bp = static_cast<double>(lr_lens[lr_lens.size() / 2]);
+        int32_t lr_med = len_hist.quantile(0.5, 250);
+        if (lr_med > 0) cal.med_long_read_len_bp = static_cast<double>(lr_med);
     }
-    auto make_qbins = [](std::vector<int32_t>& vals, double fallback) -> std::vector<FragLenBin> {
-        if (vals.empty()) return {{fallback, 1.0}};
-        std::sort(vals.begin(), vals.end());
+    auto make_qbins = [](const ExactLenHist& hist, double fallback) -> std::vector<FragLenBin> {
+        if (hist.total == 0) return {{fallback, 1.0}};
         constexpr int B = 16;
         std::map<int32_t, double> merged;
         for (int b = 0; b < B; ++b) {
-            size_t idx = std::min(vals.size() - 1, static_cast<size_t>(((b + 0.5) / B) * vals.size()));
-            int32_t fv = std::max<int32_t>(15, vals[idx]);
+            int32_t fv = std::max<int32_t>(15, hist.quantile((b + 0.5) / static_cast<double>(B)));
             merged[fv] += 1.0 / B;
         }
         std::vector<FragLenBin> out;
@@ -2054,11 +2113,11 @@ static int run_ref_bam_pipeline(
     };
     cal.ch_models.resize(n_bams_cap * 2);
     for (size_t bi = 0; bi < n_bams_cap; ++bi) {
-        auto sb = make_qbins(se_len_res[bi], cal.med_read_len_bp);
-        double r_med = se_len_res[bi].empty() ? cal.med_read_len_bp : static_cast<double>(se_len_res[bi][se_len_res[bi].size() / 2]);
+        auto sb = make_qbins(se_len_hist[bi], cal.med_read_len_bp);
+        double r_med = (se_len_hist[bi].total == 0) ? cal.med_read_len_bp : static_cast<double>(se_len_hist[bi].quantile(0.5));
         cal.ch_models[2 * bi] = {sb, r_med};
-        if (pe_len_res[bi].size() >= 10) {
-            cal.ch_models[2 * bi + 1] = {make_qbins(pe_len_res[bi], 2.0 * r_med), r_med};
+        if (pe_len_hist[bi].total >= 10) {
+            cal.ch_models[2 * bi + 1] = {make_qbins(pe_len_hist[bi], 2.0 * r_med), r_med};
         } else {
             cal.ch_models[2 * bi + 1] = {{{std::max(r_med + 20.0, 2.0 * r_med), 1.0}}, r_med};
         }
@@ -2067,6 +2126,66 @@ static int run_ref_bam_pipeline(
     uint64_t total_g_bp = 1;
     for (int32_t l : ref_lens) total_g_bp += static_cast<uint64_t>(std::max(l, 0));
     cal.bg_density_per_bp = static_cast<double>(total_unspliced_p1) / static_cast<double>(total_g_bp);
+    // Derived Beta-Binomial retained-intron null rate (zero count cutoff, zero picked quantile):
+    // Symmetric Cauchy IRLS over length-invariant per-base intronic depth u_depth = ov_bp / ilen across all
+    // Pass-1 majority-spliced introns (initialized at the s-weighted median so true RI/alt-exon outliers cannot trap it),
+    // estimating pooled background rate rho and between-intron overdispersion phi_pre, floored by exact
+    // two-dinucleotide splice-error probability (1 - (1 - e_lib)^2)^2.
+    {
+        double e_lib = (p1_err_den > 0.0) ? std::max(0.002, std::min(0.25, p1_err_num / p1_err_den)) : 0.005;
+        double p_dinuc_fail = 1.0 - (1.0 - e_lib) * (1.0 - e_lib);
+        double p_both_fail = p_dinuc_fail * p_dinuc_fail;
+        double rho = 0.05;
+        double phi_pre = 0.05;
+        if (!p1_iv_us.empty()) {
+            std::vector<std::pair<double, double>> rw;
+            rw.reserve(p1_iv_us.size());
+            double tot_sw = 0.0;
+            for (const auto& us : p1_iv_us) {
+                rw.push_back({us.first / (us.first + us.second), us.second});
+                tot_sw += us.second;
+            }
+            std::sort(rw.begin(), rw.end());
+            double acc_w = 0.0;
+            rho = rw.front().first;
+            for (const auto& pr : rw) {
+                acc_w += pr.second;
+                if (acc_w >= 0.5 * tot_sw) { rho = pr.first; break; }
+            }
+            rho = std::max(0.001, std::min(0.25, rho));
+            for (int it = 0; it < 6; ++it) {
+                double wu = 0.0, wn = 0.0;
+                double r_cur = std::max(1e-4, std::min(0.5, rho));
+                for (const auto& us : p1_iv_us) {
+                    double n = us.first + us.second;
+                    double mu = r_cur * n;
+                    double var = mu * (1.0 - r_cur) + phi_pre * mu * mu;
+                    double z = std::fabs(us.first - mu) / std::sqrt(std::max(var, 1.0));
+                    double w = 1.0 / (1.0 + z * z);
+                    wu += w * us.first;
+                    wn += w * n;
+                }
+                rho = (wu + 0.5) / (wn + 10.0);
+                double r_upd = std::max(1e-4, std::min(0.5, std::max(p_both_fail, rho)));
+                double num_phi = 0.0, den_phi = 0.0;
+                for (const auto& us : p1_iv_us) {
+                    double n = us.first + us.second;
+                    double mu = r_upd * n;
+                    double var = mu * (1.0 - r_upd) + phi_pre * mu * mu;
+                    double z_pos = (us.first > mu) ? ((us.first - mu) / std::sqrt(std::max(var, 1.0))) : 0.0;
+                    double w = 1.0 / (1.0 + z_pos * z_pos);
+                    double excess = (us.first - mu) * (us.first - mu) - mu * (1.0 - r_upd);
+                    num_phi += w * excess;
+                    den_phi += w * mu * mu;
+                }
+                if (den_phi > 10.0) {
+                    phi_pre = std::max(0.05, std::min(2.0, num_phi / den_phi));
+                }
+            }
+        }
+        double rho_adj = rho * (1.0 + std::sqrt(std::max(0.0, phi_pre - 0.05)));
+        cal.ret_intron_null = std::min(0.25, std::max(p_both_fail, rho_adj));
+    }
 
     if (fai.loaded && !sampled_juncs.empty()) {
         std::string cseq, m_fwd, m_rev;

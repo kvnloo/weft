@@ -341,22 +341,20 @@ static inline double lr_estimate_depth_free_error(
             for (uint32_t j : it->second) if (j > i) ++hits[j];
         }
         uint32_t best_j = UINT32_MAX, best_h = 4;
-        uint32_t samp_j = UINT32_MAX;
-        uint64_t samp_h = UINT64_MAX;
+        std::vector<uint32_t> topo_js;
         for (const auto& kv : hits) {
             if (kv.second > best_h || (kv.second == best_h && kv.first < best_j)) {
                 best_h = kv.second; best_j = kv.first;
             }
-            if (kv.second >= 4) {
-                uint64_t kh = lr_splitmix64((static_cast<uint64_t>(i) << 32) ^ static_cast<uint64_t>(kv.first));
-                if (kh < samp_h) { samp_h = kh; samp_j = kv.first; }
-            }
+            if (kv.second >= 4) topo_js.push_back(kv.first);
         }
         if (best_j == UINT32_MAX) continue;
+        std::sort(topo_js.begin(), topo_js.end());
         LRMinMap mm_i;
         mm_i.build(mins[i], static_cast<uint32_t>(seqs[i].size()), K_PROBE);
-        // Check alignment topology on a random overlapping partner (distinguishes shotgun dovetails from whole molecules!)
-        if (samp_j != UINT32_MAX) {
+        // Check alignment topology deterministically on median-index overlapping partner (zero RNG!)
+        if (!topo_js.empty()) {
+            uint32_t samp_j = topo_js[topo_js.size() / 2];
             bool rc_s = false;
             auto ch_s = lr_chain_read_to_map(mins[samp_j], static_cast<uint32_t>(seqs[samp_j].size()), mm_i, K_PROBE, allow_rc, rc_s);
             if (ch_s.size() >= 4) {
@@ -597,13 +595,6 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
     (void)n_threads;
 #endif
 
-    // Error-calibrated minimizer k_m in [11, 13] via (1 - eps)^k_m ~ 0.35 (using depth-free eps_est)
-    double e_cl = std::max(0.02, std::min(0.25, eps_est));
-    int km = static_cast<int>(std::floor(std::log(0.35) / std::log(1.0 - e_cl)));
-    km = std::max(11, std::min(13, km));
-    out_km_used = km;
-    const int W_MIN = 5;
-
     // 1. Normalize DNA (U->T), trim variable terminal polyA/polyT tails, & canonicalize read order
     //    (sorting normalized sequences by (length desc, lex asc) guarantees 100% invariance to input file row order!)
     std::vector<std::string> seqs = std::move(raw_reads);
@@ -616,6 +607,28 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
         if (a.size() != b.size()) return a.size() > b.size();
         return a < b;
     });
+
+    // Zero-hash error calibration from a uniform Bresenham stride of up to 4,096 reads across canonically sorted `seqs`
+    // (guarantees LR k_m and contigs are 100% independent of any Pass-0 hash salt!)
+    double eps_cal = eps_est;
+    {
+        size_t ns_cal = std::min<size_t>(N, 4096);
+        std::vector<std::string> cal_samp;
+        cal_samp.reserve(ns_cal);
+        for (size_t si = 0; si < ns_cal; ++si) {
+            cal_samp.push_back(seqs[(si * N) / ns_cal]);
+        }
+        int cal_pairs = 0;
+        double e_b = lr_estimate_depth_free_error(cal_samp, stranded_mode == 3, cal_pairs);
+        if (cal_pairs >= 4 && e_b > 0.0) eps_cal = e_b;
+    }
+
+    // Error-calibrated minimizer k_m in [11, 13] via (1 - eps)^k_m ~ 0.35 (using zero-hash eps_cal)
+    double e_cl = std::max(0.02, std::min(0.25, eps_cal));
+    int km = static_cast<int>(std::floor(std::log(0.35) / std::log(1.0 - e_cl)));
+    km = std::max(11, std::min(13, km));
+    out_km_used = km;
+    const int W_MIN = 5;
     std::vector<std::vector<LRMinHit>> mins(N);
     std::vector<int32_t> idx_lo(N, 0), idx_hi(N, 0);
     #pragma omp parallel for schedule(dynamic, 64)
@@ -644,21 +657,29 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
         if (seqs[a].size() != seqs[b].size()) return seqs[a].size() > seqs[b].size();
         return a < b;
     });
-    std::vector<uint32_t> inv_ord(N);
-    std::iota(inv_ord.begin(), inv_ord.end(), 0);
-    std::sort(inv_ord.begin(), inv_ord.end(), [](uint32_t a, uint32_t b) {
-        return lr_splitmix64(static_cast<uint64_t>(a) + 1ULL) < lr_splitmix64(static_cast<uint64_t>(b) + 1ULL);
-    });
-
+    // Canonical length-stratified Bresenham stride over `order` (zero hash-randomness, zero RNG!):
+    // Evenly represents all 128 length quantiles of reads sharing minimizer h.
     struct InvEntry { uint32_t rid; uint32_t pos; uint8_t is_rc; };
     std::unordered_map<uint64_t, std::vector<InvEntry>> inv;
+    std::unordered_map<uint64_t, uint32_t> seen_df;
     inv.reserve(df.size() / 2);
-    for (uint32_t i : inv_ord) {
+    seen_df.reserve(df.size() / 2);
+    for (uint32_t i : order) {
+        std::unordered_set<uint64_t> taken_r;
+        taken_r.reserve(mins[i].size());
         for (const auto& mh : mins[i]) {
             auto it = df.find(mh.h);
             if (it != df.end() && it->second >= 2) {
+                if (!taken_r.insert(mh.h).second) continue;
+                uint32_t d = it->second;
+                uint32_t idx_s = seen_df[mh.h]++;
                 auto& vec = inv[mh.h];
-                if (vec.size() < 128) vec.push_back({i, mh.pos, mh.is_rc});
+                if (d <= 128) {
+                    vec.push_back({i, mh.pos, mh.is_rc});
+                } else if (vec.size() < 128 &&
+                           static_cast<uint64_t>(idx_s) * 128ULL >= static_cast<uint64_t>(vec.size()) * static_cast<uint64_t>(d)) {
+                    vec.push_back({i, mh.pos, mh.is_rc});
+                }
             }
         }
     }

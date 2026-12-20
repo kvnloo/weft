@@ -2,9 +2,11 @@
 from __future__ import annotations
 from collections import defaultdict
 from typing import Dict, List, Tuple
+import itertools
 import math
 import numpy as np
 from scipy.optimize import nnls
+from scipy.special import betainc
 
 from .core import LocusSolution, MEU, SegmentDAG
 
@@ -39,16 +41,10 @@ def refine_unphased_bridges_cross_cell(
     S = len(cell_ids)
     n_bridges = len(sol.unphased_bridges)
     alpha_bonf = alpha / max(n_bridges, 1)
-    n_perm = max(400, int(math.ceil(4.0 / max(alpha_bonf, 1e-4))))
-    n_perm = min(n_perm, 50000)
-
     new_paths = list(sol.paths)
     new_abund = list(sol.abundances)
     still_unphased: List[int] = []
     any_phased = False
-
-    # Deterministic per-locus seed derived from graph geometry & cell count (not a fixed constant)
-    rng = np.random.default_rng((dag.n_nodes * 1000003 + S * 9176 + len(meus)) & 0xFFFFFFFF)
 
     for b in sol.unphased_bridges:
         pre_map: Dict[Tuple[int, ...], int] = {}
@@ -130,19 +126,100 @@ def refine_unphased_bridges_cross_cell(
         ss_tot = float(np.sum((Q_frac - Q_frac.mean(axis=0, keepdims=True)) ** 2))
         r2_fit = 1.0 - (ss_res / max(ss_tot, 1e-12))
 
-        # Exact cell-permutation null test on BOTH centered cross-covariance Frobenius norm AND R^2!
+        # Exact zero-RNG depth-stratified cross-cell covariance test (matching C++ engine):
+        # Exact complete permutation enumeration when prod(m_s!) <= 5,040 (nv = 5..8), and exact Kazi-Aoual (1995)
+        # 4th-moment distribution-free permutation variance + bounded Beta tail above that.
         P_cent = P_frac - P_frac.mean(axis=0, keepdims=True)
         Q_cent = Q_frac - Q_frac.mean(axis=0, keepdims=True)
-        obs_frob = float(np.linalg.norm(P_cent.T @ Q_cent, ord="fro"))
         Sv = P_cent.shape[0]
-
-        n_ge = 0
-        for _ in range(n_perm):
-            perm = rng.permutation(Sv)
-            pf = float(np.linalg.norm(P_cent.T @ Q_cent[perm], ord="fro"))
-            if pf >= obs_frob - 1e-12:
-                n_ge += 1
-        p_val = (n_ge + 1.0) / (n_perm + 1.0)
+        if Sv < 3:
+            p_val = 1.0
+        else:
+            cell_depths = (P_c.sum(axis=1) + Q_c.sum(axis=1))
+            depth_ord = np.argsort(cell_depths, kind="mergesort")
+            strata_sz = Sv if Sv < 8 else min(16, max(4, Sv // 8))
+            strata = []
+            for st in range(0, Sv, strata_sz):
+                en = min(Sv, st + strata_sz)
+                if strata and (en - st) < 4:
+                    strata[-1] = depth_ord[strata[-1][0]:en] if isinstance(strata[-1], tuple) else np.concatenate([strata[-1], depth_ord[st:en]])
+                else:
+                    strata.append(depth_ord[st:en])
+            tot_p = 1
+            for s_idx in strata:
+                m = len(s_idx)
+                if m > 7:
+                    tot_p = 100000
+                    break
+                tot_p *= math.factorial(m)
+                if tot_p > 5040:
+                    break
+            if tot_p <= 5040:
+                obs_stat = float(np.sum((P_cent.T @ Q_cent) ** 2))
+                if obs_stat <= 1e-18:
+                    p_val = 1.0
+                else:
+                    p_lists = [list(itertools.permutations(range(len(s_idx)))) for s_idx in strata]
+                    exceed = 0
+                    for combo in itertools.product(*p_lists):
+                        C = np.zeros((D_pre, D_suf), dtype=float)
+                        for s_idx, perm in zip(strata, combo):
+                            C += P_cent[s_idx].T @ Q_cent[s_idx[list(perm)]]
+                        if float(np.sum(C * C)) >= obs_stat - 1e-12:
+                            exceed += 1
+                    p_val = float(exceed) / float(tot_p)
+            else:
+                As, Bs, dXs, dYs, ms = [], [], [], [], []
+                C_obs = np.zeros((D_pre, D_suf), dtype=float)
+                for s_idx in strata:
+                    m = len(s_idx)
+                    if m < 2:
+                        continue
+                    Xs = P_cent[s_idx] - P_cent[s_idx].mean(axis=0, keepdims=True)
+                    Ys = Q_cent[s_idx] - Q_cent[s_idx].mean(axis=0, keepdims=True)
+                    As.append(Xs.T @ Xs)
+                    Bs.append(Ys.T @ Ys)
+                    dXs.append(float(np.sum(np.sum(Xs ** 2, axis=1) ** 2)))
+                    dYs.append(float(np.sum(np.sum(Ys ** 2, axis=1) ** 2)))
+                    ms.append(float(m))
+                    C_obs += Xs.T @ Ys
+                obs_stat = float(np.sum(C_obs * C_obs))
+                M_sqrt = sum(float(np.sqrt(np.linalg.norm(A, "fro") * np.linalg.norm(B, "fro"))) for A, B in zip(As, Bs))
+                M_T = M_sqrt * M_sqrt
+                if M_T <= 1e-24 or obs_stat <= 0.0:
+                    p_val = 1.0
+                else:
+                    R2 = min(1.0, max(0.0, obs_stat / M_T))
+                    mu_T = 0.0
+                    var_T = 0.0
+                    G = len(As)
+                    for i_s in range(G):
+                        m1 = ms[i_s]
+                        df1 = m1 - 1.0
+                        A1 = float(np.trace(As[i_s])); B1 = float(np.trace(Bs[i_s]))
+                        A2 = float(np.sum(As[i_s] * As[i_s])); B2 = float(np.sum(Bs[i_s] * Bs[i_s]))
+                        mu_T += (A1 * B1) / df1
+                        if m1 >= 4.0:
+                            t1 = 2.0 * (df1 * A2 - A1 * A1) * (df1 * B2 - B1 * B1) / (df1 * df1 * (m1 + 1.0) * (m1 - 2.0))
+                            t2 = (m1 * (m1 + 1.0) * dXs[i_s] - df1 * (A1 * A1 + 2.0 * A2)) * (m1 * (m1 + 1.0) * dYs[i_s] - df1 * (B1 * B1 + 2.0 * B2)) / (m1 * df1 * (m1 + 1.0) * (m1 - 2.0) * (m1 - 3.0))
+                            var_T += max(0.0, t1 + t2)
+                        elif m1 >= 3.0:
+                            var_T += 0.5 * (A2 * B2) / (df1 * df1)
+                        for j_s in range(i_s + 1, G):
+                            df2 = ms[j_s] - 1.0
+                            trAA = float(np.sum(As[i_s] * As[j_s]))
+                            trBB = float(np.sum(Bs[i_s] * Bs[j_s]))
+                            var_T += 4.0 * (trAA * trBB) / (df1 * df2)
+                    mu_R = mu_T / M_T
+                    var_R = var_T / (M_T * M_T)
+                    if mu_R <= 1e-12 or mu_R >= 1.0 - 1e-12 or var_R <= 1e-18:
+                        p_val = 0.0 if R2 > mu_R + 1e-9 else 1.0
+                    else:
+                        var_R = min(var_R, 0.99 * mu_R * (1.0 - mu_R))
+                        ab = (mu_R * (1.0 - mu_R) / var_R) - 1.0
+                        a_b = max(1e-3, mu_R * ab)
+                        b_b = max(1e-3, (1.0 - mu_R) * ab)
+                        p_val = float(betainc(b_b, a_b, max(0.0, 1.0 - R2)))
 
         # Strict acceptance: Bonferroni-corrected permutation p <= alpha_bonf AND tight simplex fit (R^2 >= 0.80)
         # AND non-degenerate transition matrix (max entry meaningfully above uniform)!

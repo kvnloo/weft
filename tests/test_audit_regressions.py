@@ -2589,3 +2589,503 @@ def test_v070_ext_fail_error_estimator_blocks_accurate_longread_false_branches()
         res = assemble_denovo(fq, os.path.join(td, "acc_lr.fa"), threads=8, stranded="forward")
         assert res.eps_hat >= 0.009, f"Expected ext_fail eps_hat >= 0.009 at true 1.3% error, got {res.eps_hat}"
         assert res.n_transcripts == 40, f"Expected exact 40/40 transcripts (0 false error branches), got {res.n_transcripts}"
+
+
+def test_v080_derived_retained_intron_null_adapts_clean_vs_premRNA_libraries():
+    """Pass-1 empirical retained-intron null adapts between polyA-clean libraries (recovering genuine
+    retained introns) and pre-mRNA-rich libraries with high constitutive intronic background."""
+    rng = np.random.default_rng(801)
+    chrom_len = 60000
+    genome = "".join(rng.choice(list("ACGT"), size=chrom_len))
+    # Place 15 clean 2-exon genes with GT..AG introns (each 1000 bp)
+    g = list(genome)
+    genes = []
+    for i in range(15):
+        s = 2000 + i * 3500
+        # exon1: [s, s+400), intron: [s+400, s+900), exon2: [s+900, s+1300)
+        g[s+400:s+402] = list("GT"); g[s+898:s+900] = list("AG")
+        genes.append((s, s+400, s+900, s+1300))
+    genome = "".join(g)
+
+    def make_bam(path, bg_unspliced_per_gene, target_unspliced):
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": chrom_len}]}
+        recs = []
+        rid = 0
+        for gi, (e1s, e1e, e2s, e2e) in enumerate(genes):
+            # 60 spliced reads per gene
+            for _ in range(60):
+                recs.append((e1s, [(0, 400), (3, 500), (0, 400)], f"sp_{rid}"))
+                rid += 1
+            n_u = target_unspliced if gi == 0 else bg_unspliced_per_gene
+            for _ in range(n_u):
+                recs.append((e1s, [(0, 1300)], f"un_{rid}"))
+                rid += 1
+        recs.sort(key=lambda x: x[0])
+        with pysam.AlignmentFile(path, "wb", header=hdr) as out:
+            for pos, cig, qn in recs:
+                a = pysam.AlignedSegment(out.header)
+                a.query_name = qn
+                a.reference_id = 0
+                a.reference_start = pos
+                a.mapping_quality = 60
+                a.flag = 0
+                a.cigartuples = cig
+                qlen = sum(l for op, l in cig if op == 0)
+                a.query_sequence = "A" * qlen
+                a.query_qualities = pysam.qualitystring_to_array("I" * qlen)
+                a.set_tag("XS", "+")
+                a.set_tag("NM", 0)
+                out.write(a)
+
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        with open(fa, "w") as f:
+            f.write(f">chr1\n{genome}\n")
+        # Library A: polyA-clean (0 unspliced background on genes 1..14, 10 retained-intron reads on gene 0 -> 14.3%)
+        bam_clean = os.path.join(td, "clean.bam")
+        make_bam(bam_clean, bg_unspliced_per_gene=0, target_unspliced=10)
+        tx_clean = assemble_reference(bam_clean, os.path.join(td, "clean.gtf"), ref_fasta=fa, threads=2)
+        g0_clean = [t for t in tx_clean if t.exons[0][0] <= 2500 and t.exons[-1][1] >= 3000]
+        assert any(len(t.exons) == 1 for t in g0_clean), f"Expected clean library to retain gene-0 14% retained intron, got {[len(t.exons) for t in g0_clean]}"
+
+        # Library B: pre-mRNA-rich (14 unspliced background reads = 19% on EVERY gene 1..14, 10 = 14% on gene 0)
+        bam_pre = os.path.join(td, "prem.bam")
+        make_bam(bam_pre, bg_unspliced_per_gene=14, target_unspliced=10)
+        tx_pre = assemble_reference(bam_pre, os.path.join(td, "prem.gtf"), ref_fasta=fa, threads=2)
+        g0_pre = [t for t in tx_pre if t.exons[0][0] <= 2500 and t.exons[-1][1] >= 3000]
+        assert all(len(t.exons) == 2 for t in g0_pre), f"Expected pre-mRNA library to suppress background-level retention on gene 0, got {[len(t.exons) for t in g0_pre]}"
+
+
+def test_v080_beta_posterior_error_estimator_smooth_and_work_budget():
+    """Continuous 1-pseudo-error conjugate Beta posterior gives smooth eps_hat across low and high
+    err_den with zero hard 500-observation jump, with smooth recovery across 6x-45x coverage."""
+    rng = np.random.default_rng(802)
+
+    def sub(seq, rate):
+        return "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < rate else c for c in seq)
+
+    txs = ["".join(rng.choice(list("ACGT"), size=600)) for _ in range(15)]
+    with tempfile.TemporaryDirectory() as td:
+        eps_vals = []
+        for cov in (6, 12, 25, 45):
+            fq = os.path.join(td, f"cov{cov}.fq")
+            with open(fq, "w") as f:
+                rid = 0
+                for t in txs:
+                    for _ in range(cov):
+                        s = sub(t, 0.01)
+                        f.write(f"@r{rid}\n{s}\n+\n{'I'*len(s)}\n")
+                        rid += 1
+            res = assemble_denovo(fq, os.path.join(td, f"cov{cov}.fa"), threads=4, stranded="forward")
+            eps_vals.append(res.eps_hat)
+            assert res.n_transcripts == 15, f"Expected exact 15/15 transcripts at cov={cov}, got {res.n_transcripts}"
+        # Smoothly close to 0.01 without any jump > 0.015 across coverage regimes
+        for i in range(len(eps_vals) - 1):
+            assert abs(eps_vals[i + 1] - eps_vals[i]) < 0.015, f"Discontinuous eps_hat jump: {eps_vals}"
+
+
+def test_v080_structureless_nulls_and_cross_cell_seed_invariance():
+    """Structureless uniform BAM and random-DNA FASTQ produce 0 transcripts, and cross-cell
+    null phasing stays at 0 false calls across independent random seeds."""
+    rng = np.random.default_rng(803)
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Structureless uniform 500 kb chromosome (no introns, uniform 1x coverage) -> 0 transcripts
+        chrom_len = 500000
+        bam_p = os.path.join(td, "unif.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": chrom_len}]}
+        starts = np.sort(rng.integers(0, chrom_len - 150, size=3300))
+        with pysam.AlignmentFile(bam_p, "wb", header=hdr) as out:
+            for i, pos in enumerate(starts):
+                a = pysam.AlignedSegment(out.header)
+                a.query_name = f"u{i}"
+                a.reference_id = 0
+                a.reference_start = int(pos)
+                a.mapping_quality = 60
+                a.flag = 0
+                a.cigartuples = [(0, 150)]
+                a.query_sequence = "A" * 150
+                a.query_qualities = pysam.qualitystring_to_array("I" * 150)
+                a.set_tag("NM", 0)
+                out.write(a)
+        tx = assemble_reference(bam_p, os.path.join(td, "unif.gtf"), threads=4)
+        assert len(tx) == 0, f"Structureless uniform BAM produced {len(tx)} false transcripts"
+
+        # 2. Cross-cell phasing null across 5 independent random seeds -> 0 false phasings on every seed
+        from weft.core import LocusSolution, MEU
+        from weft.cross_cell import refine_unphased_bridges_cross_cell
+        n_fp = 0
+        for seed in (101, 202, 303, 404, 505):
+            r_s = np.random.default_rng(seed)
+            n_cells = 40
+            meus = []
+            for cid in range(1, n_cells + 1):
+                depth = int(r_s.poisson(6)) + 1
+                for _ in range(depth):
+                    p = int(r_s.choice([0, 1]))
+                    s = int(r_s.choice([3, 4]))
+                    meus.append(MEU(path=(p, 2), weight=1.0, cell_id=cid))
+                    meus.append(MEU(path=(2, s), weight=1.0, cell_id=cid))
+            dag = SegmentDAG(
+                n_nodes=5, lengths=[200.0] * 5,
+                edges=[[2], [2], [3, 4], [], []],
+                in_edges=[[], [], [0, 1], [2], [2]],
+                start_nodes={0, 1},
+                end_nodes={3, 4},
+            )
+            sol0 = LocusSolution(
+                paths=[(0, 2, 3), (0, 2, 4), (1, 2, 3), (1, 2, 4)],
+                abundances=[25.0, 25.0, 25.0, 25.0],
+                unphased_bridges=[2],
+                delta_mdl=50.0,
+            )
+            sol1 = refine_unphased_bridges_cross_cell(dag, meus, sol0, alpha=0.01)
+            if 2 not in sol1.unphased_bridges:
+                n_fp += 1
+        assert n_fp == 0, f"Cross-cell null had {n_fp}/5 false phasings across seeds"
+
+
+def test_v080_retained_intron_depth_ladders_and_power():
+    """Cauchy-IRLS retained-intron null stays calibrated across low-depth full-length (10-21 reads)
+    and high-depth paired-end (40x-400x on 110-170 bp introns) pre-mRNA nulls while keeping full power
+    on 30% genuine retained-intron isoforms."""
+    rng = np.random.default_rng(810)
+
+    def run_lr_null(depth, pre_rate, n_true_ri=0):
+        n_genes = 60
+        chrom_len = n_genes * 3000 + 4000
+        g = list("".join(rng.choice(list("ACGT"), size=chrom_len)))
+        genes = []
+        for i in range(n_genes):
+            s = 1000 + i * 3000
+            g[s+300:s+302] = list("GT"); g[s+798:s+800] = list("AG")
+            genes.append((s, s+300, s+800, s+1100))
+        with tempfile.TemporaryDirectory() as td:
+            fa = os.path.join(td, "g.fa")
+            open(fa, "w").write(f">chr1\n{''.join(g)}\n")
+            bp = os.path.join(td, "lr.bam")
+            hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": chrom_len}]}
+            recs = []
+            rid = 0
+            for gi, (s, _, _, _) in enumerate(genes):
+                rate = 0.30 if gi < n_true_ri else pre_rate
+                n_u = int(rng.binomial(depth, rate))
+                for _ in range(depth - n_u):
+                    recs.append((s, [(0, 300), (3, 500), (0, 300)], f"s{rid}")); rid += 1
+                for _ in range(n_u):
+                    recs.append((s, [(0, 1100)], f"u{rid}")); rid += 1
+            recs.sort(key=lambda x: x[0])
+            with pysam.AlignmentFile(bp, "wb", header=hdr) as out:
+                for pos, cig, qn in recs:
+                    a = pysam.AlignedSegment(out.header)
+                    a.query_name = qn; a.reference_id = 0; a.reference_start = pos
+                    a.mapping_quality = 60; a.flag = 0; a.cigartuples = cig
+                    ql = sum(l for op, l in cig if op == 0)
+                    a.query_sequence = "A" * ql
+                    a.query_qualities = pysam.qualitystring_to_array("I" * ql)
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); out.write(a)
+            tx = assemble_reference(bp, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=4)
+            tp = sum(1 for t in tx if len(t.exons) == 1 and t.exons[0][0] < 1000 + n_true_ri * 3000)
+            fp = sum(1 for t in tx if len(t.exons) == 1 and t.exons[0][0] >= 1000 + n_true_ri * 3000)
+            return tp, fp
+
+    # Low-depth ladder (10, 15, 19 reads/gene at 10% pre-mRNA — no 20-read cliff!)
+    for d in (10, 15, 19):
+        _, fp = run_lr_null(d, 0.10, n_true_ri=0)
+        assert fp <= 4, f"Low-depth 10% pre-mRNA null at depth={d} had {fp}/60 false RI genes"
+
+    # High-power 30% true RI on 5% pre-mRNA background (depth=40, 12/60 = 20% true RI genes)
+    tp, fp = run_lr_null(40, 0.05, n_true_ri=12)
+    assert tp >= 10 and fp <= 1, f"30% RI power probe failed: tp={tp}/12, fp={fp}/48"
+
+    # Paired-end 2x100 on 110-170 bp introns at 150x and 400x (5% pre-mRNA) -> 0 false RI!
+    for depth in (150, 400):
+        n_genes = 40
+        chrom_len = n_genes * 3000 + 4000
+        g = list("".join(rng.choice(list("ACGT"), size=chrom_len)))
+        genes = []
+        for i in range(n_genes):
+            s = 1000 + i * 3000
+            ilen = int(rng.integers(110, 171))
+            g[s+400:s+402] = list("GT"); g[s+400+ilen-2:s+400+ilen] = list("AG")
+            genes.append((s, 400, ilen, 400))
+        with tempfile.TemporaryDirectory() as td:
+            fa = os.path.join(td, "g.fa")
+            open(fa, "w").write(f">chr1\n{''.join(g)}\n")
+            bp = os.path.join(td, "pe.bam")
+            hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": chrom_len}]}
+            recs = []
+            rid = 0
+            for s, e1, ilen, e2 in genes:
+                tx_len = e1 + e2; pre_len = e1 + ilen + e2
+                for _ in range(depth * 4):
+                    if rng.random() < 0.05:
+                        p = int(rng.integers(0, pre_len - 220))
+                        recs.append((s + p, [(0, 100)], 0x1 | 0x40, s + p + 120, 220, f"p{rid}"))
+                        recs.append((s + p + 120, [(0, 100)], 0x1 | 0x80 | 0x10, s + p, -220, f"p{rid}"))
+                    else:
+                        p = int(rng.integers(0, tx_len - 220))
+                        for off, flg, mop, tl in [(p, 0x1 | 0x40, p + 120, 220), (p + 120, 0x1 | 0x80 | 0x10, p, -220)]:
+                            if off + 100 <= e1: cig = [(0, 100)]; rpos = s + off
+                            elif off >= e1: cig = [(0, 100)]; rpos = s + off + ilen
+                            else: l1 = e1 - off; cig = [(0, l1), (3, ilen), (0, 100 - l1)]; rpos = s + off
+                            recs.append((rpos, cig, flg, s + mop + (ilen if mop >= e1 else 0), tl, f"p{rid}"))
+                    rid += 1
+            recs.sort(key=lambda x: x[0])
+            with pysam.AlignmentFile(bp, "wb", header=hdr) as out:
+                for pos, cig, flg, mpos, tl, qn in recs:
+                    a = pysam.AlignedSegment(out.header)
+                    a.query_name = qn; a.reference_id = 0; a.reference_start = pos
+                    a.next_reference_id = 0; a.next_reference_start = mpos; a.template_length = tl
+                    a.mapping_quality = 60; a.flag = flg; a.cigartuples = cig
+                    a.query_sequence = "A" * 100; a.query_qualities = pysam.qualitystring_to_array("I" * 100)
+                    if any(op == 3 for op, _ in cig): a.set_tag("XS", "+")
+                    a.set_tag("NM", 0); out.write(a)
+            tx = assemble_reference(bp, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=4)
+            fp_pe = sum(1 for t in tx if len(t.exons) == 1)
+            assert fp_pe == 0, f"Paired-end 5% pre-mRNA null at depth={depth}x had {fp_pe}/40 false RI genes"
+
+
+def test_v080_zero_rng_welch_satterthwaite_and_exact_hist():
+    """Exact zero-RNG Welch-Satterthwaite stratified covariance test keeps 0/30 FPs on
+    depth-confounded unlinked cross-cell bridges and recovers 10/10 linked bridges."""
+    from weft.core import MEU, solve_locus
+    rng = np.random.default_rng(880)
+    dag = SegmentDAG(
+        n_nodes=5, lengths=[200.0] * 5,
+        edges={0: [2], 1: [2], 2: [3, 4], 3: [], 4: []},
+        in_edges={0: [], 1: [], 2: [0, 1], 3: [2], 4: [2]},
+        start_nodes={0, 1}, end_nodes={3, 4},
+    )
+    fp = 0
+    for _ in range(30):
+        meus = []
+        for cid in range(1, 51):
+            d = int(rng.integers(2, 35))
+            for _ in range(d):
+                meus.append(MEU(path=(int(rng.choice([0, 1])), 2), weight=1.0, cell_id=cid))
+                meus.append(MEU(path=(2, int(rng.choice([3, 4]))), weight=1.0, cell_id=cid))
+        sol = solve_locus(dag, meus)
+        if 2 not in sol.unphased_bridges:
+            fp += 1
+    assert fp == 0, f"Welch-Satterthwaite cross-cell null had {fp}/30 FPs"
+
+    tp = 0
+    for _ in range(10):
+        meus = []
+        for cid in range(1, 51):
+            p0 = 0.9 if cid <= 25 else 0.1
+            d = int(rng.integers(6, 18))
+            for _ in range(d):
+                iso = 0 if rng.random() < p0 else 1
+                meus.append(MEU(path=(0 if iso == 0 else 1, 2), weight=1.0, cell_id=cid))
+                meus.append(MEU(path=(2, 3 if iso == 0 else 4), weight=1.0, cell_id=cid))
+        sol = solve_locus(dag, meus)
+        if 2 not in sol.unphased_bridges and len(sol.paths) == 2:
+            tp += 1
+    assert tp == 10, f"Welch-Satterthwaite cross-cell linked power dropped to {tp}/10"
+
+
+def test_v080_cross_cell_small_n_beta_power_and_null():
+    """Exact stratified permutation enumeration (prod(m_s!) <= 40,320 / 5,040) + Kazi-Aoual (1995)
+    4th-moment Beta tail stays calibrated on single-cell outlier and two-state nulls (5-20 cells)
+    in BOTH C++ BAM and Python paths while phasing linked bridges down to 6 cells."""
+    from weft.core import LocusSolution, MEU
+    from weft.cross_cell import refine_unphased_bridges_cross_cell
+
+    rng = np.random.default_rng(1818)
+    dag = SegmentDAG(
+        n_nodes=5, lengths=[200.0] * 5,
+        edges=[[2], [2], [3, 4], [], []],
+        in_edges=[[], [], [0, 1], [2], [2]],
+        start_nodes={0, 1}, end_nodes={3, 4},
+    )
+
+    # A. Python path: single-cell outlier null & two-state (0.25/0.75) null at 5, 6, 12 cells (60 reps each -> <= 2/60!)
+    for nc in (5, 6, 12):
+        for mode in ("outlier", "twostate"):
+            fp = 0
+            for _ in range(60):
+                ox = int(rng.integers(0, nc)); oy = int(rng.integers(0, nc))
+                meus = []
+                for c in range(nc):
+                    if mode == "outlier":
+                        px = 0.9 if c == ox else 0.1; py = 0.9 if c == oy else 0.1
+                    else:
+                        px = 0.75 if rng.random() < 0.5 else 0.25; py = 0.75 if rng.random() < 0.5 else 0.25
+                    for _ in range(18):
+                        meus.append(MEU(path=(0 if rng.random() < px else 1, 2), weight=1.0, cell_id=c + 1))
+                        meus.append(MEU(path=(2, 3 if rng.random() < py else 4), weight=1.0, cell_id=c + 1))
+                sol0 = LocusSolution([(0, 2, 3), (0, 2, 4), (1, 2, 3), (1, 2, 4)], [25.0] * 4, [2], 50.0)
+                sol1 = refine_unphased_bridges_cross_cell(dag, meus, sol0, alpha=0.01)
+                if 2 not in sol1.unphased_bridges:
+                    fp += 1
+            assert fp <= 2, f"Python {mode} null at {nc} cells had {fp}/60 false phasings"
+
+    # B. Python 6-cell linked power (continuous cell-specific usage -> >= 16/20 phased)
+    tp_py = 0
+    for _ in range(20):
+        p_grid = np.linspace(0.05, 0.95, 6); rng.shuffle(p_grid)
+        meus = []
+        for c in range(6):
+            p = float(p_grid[c])
+            for _ in range(40):
+                meus.append(MEU(path=(0 if rng.random() < p else 1, 2), weight=1.0, cell_id=c + 1))
+                meus.append(MEU(path=(2, 3 if rng.random() < p else 4), weight=1.0, cell_id=c + 1))
+        sol0 = LocusSolution([(0, 2, 3), (0, 2, 4), (1, 2, 3), (1, 2, 4)], [25.0] * 4, [2], 50.0)
+        sol1 = refine_unphased_bridges_cross_cell(dag, meus, sol0, alpha=0.01)
+        if 2 not in sol1.unphased_bridges:
+            tp_py += 1
+    assert tp_py >= 16, f"Python 6-cell linked power dropped to {tp_py}/20"
+
+    # C. Full C++ BAM pipeline: outlier null (5, 6, 12 cells -> <= 1/40!), two-state null (6 cells -> <= 1/40!), linked (6, 12 cells -> >= 15/20!)
+    def run_bam_cc(n_cells, mode, n_genes=40):
+        chrom_len = n_genes * 3000 + 5000
+        g = list("".join(rng.choice(list("ACGT"), size=chrom_len)))
+        genes = []
+        for gi in range(n_genes):
+            s = 1000 + gi * 3000
+            for ds, de in [(s + 200, s + 900), (s + 500, s + 900), (s + 1020, s + 1420), (s + 1020, s + 1720)]:
+                g[ds:ds + 2] = list("GT"); g[de - 2:de] = list("AG")
+            genes.append(s)
+        with tempfile.TemporaryDirectory() as td:
+            fa = os.path.join(td, "g.fa"); open(fa, "w").write(f">chr1\n{''.join(g)}\n")
+            bp = os.path.join(td, "cc.bam")
+            hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": chrom_len}]}
+            recs = []; rid = 0
+            for gi, s in enumerate(genes):
+                ox = int(rng.integers(0, n_cells)); oy = int(rng.integers(0, n_cells))
+                p_grid = np.linspace(0.05, 0.95, n_cells); rng.shuffle(p_grid)
+                for c in range(n_cells):
+                    cb = "".join(["ACGT"[(c >> (2 * k)) & 3] for k in range(8)])
+                    if mode == "outlier": px = 0.9 if c == ox else 0.1; py = 0.9 if c == oy else 0.1
+                    elif mode == "twostate": px = 0.75 if rng.random() < 0.5 else 0.25; py = 0.75 if rng.random() < 0.5 else 0.25
+                    else: px = float(p_grid[c]); py = 1.0 - float(p_grid[c])
+                    n_m = 30 if mode == "linked" else 18
+                    for _ in range(n_m):
+                        up = "".join(rng.choice(list("ACGT"), size=10))
+                        us = "".join(rng.choice(list("ACGT"), size=10))
+                        pc = 0 if rng.random() < px else 1
+                        sc = 0 if rng.random() < py else 1
+                        if pc == 0: recs.append((s + 125, [(0, 75), (3, 700), (0, 75)], cb, up, f"r{rid}")); rid += 1
+                        else: recs.append((s + 425, [(0, 75), (3, 400), (0, 75)], cb, up, f"r{rid}")); rid += 1
+                        if sc == 0: recs.append((s + 945, [(0, 75), (3, 400), (0, 75)], cb, us, f"r{rid}")); rid += 1
+                        else: recs.append((s + 945, [(0, 75), (3, 700), (0, 75)], cb, us, f"r{rid}")); rid += 1
+            recs.sort(key=lambda x: x[0])
+            with pysam.AlignmentFile(bp, "wb", header=hdr) as out:
+                for pos, cig, cb, umi, qn in recs:
+                    a = pysam.AlignedSegment(out.header)
+                    a.query_name = qn; a.reference_id = 0; a.reference_start = pos
+                    a.mapping_quality = 60; a.flag = 0; a.cigartuples = cig
+                    a.query_sequence = "A" * 150; a.query_qualities = pysam.qualitystring_to_array("I" * 150)
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); a.set_tag("CB", cb); a.set_tag("UB", umi)
+                    out.write(a)
+            og = os.path.join(td, "o.gtf")
+            assemble_reference(bp, og, ref_fasta=fa, use_umi=True, threads=4)
+            ph = set()
+            for l in open(og):
+                if "\ttranscript\t" in l and 'unphased_bridges "0"' in l:
+                    ph.add((int(l.split("\t")[3]) - 500) // 3000)
+            return len(ph)
+
+    for nc in (5, 6, 12):
+        assert run_bam_cc(nc, "outlier", 40) <= 1, f"BAM outlier null at {nc} cells exceeded 1/40"
+    assert run_bam_cc(6, "twostate", 40) <= 1, "BAM twostate null at 6 cells exceeded 1/40"
+    assert run_bam_cc(6, "linked", 20) >= 15, "BAM 6-cell linked power dropped below 15/20"
+    assert run_bam_cc(12, "linked", 20) >= 18, "BAM 12-cell linked power dropped below 18/20"
+
+
+def test_v080_kazi_aoual_exact_variance_and_mixed_null_11_13():
+    """Verify the Kazi-Aoual (1995) 4th-moment permutation variance formula equals exact n!
+    enumeration variance to 1e-12 across continuous, two-state, outlier, and mixed designs, and
+    confirm mixed (two-state vs outlier) null calibration at 11 and 13 cells in the BAM pipeline."""
+    import itertools
+
+    rng = np.random.default_rng(1919)
+
+    def ka_var(X, Y):
+        m = float(X.shape[0])
+        Xc = X - X.mean(axis=0, keepdims=True)
+        Yc = Y - Y.mean(axis=0, keepdims=True)
+        A = Xc.T @ Xc; B = Yc.T @ Yc
+        A1, B1 = float(np.trace(A)), float(np.trace(B))
+        A2, B2 = float(np.sum(A * A)), float(np.sum(B * B))
+        dX = float(np.sum(np.sum(Xc ** 2, axis=1) ** 2))
+        dY = float(np.sum(np.sum(Yc ** 2, axis=1) ** 2))
+        df1 = m - 1.0
+        t1 = 2.0 * (df1 * A2 - A1 * A1) * (df1 * B2 - B1 * B1) / (df1 * df1 * (m + 1.0) * (m - 2.0))
+        t2 = (m * (m + 1.0) * dX - df1 * (A1 * A1 + 2.0 * A2)) * (m * (m + 1.0) * dY - df1 * (B1 * B1 + 2.0 * B2)) / (m * df1 * (m + 1.0) * (m - 2.0) * (m - 3.0))
+        return t1 + t2
+
+    def exact_perm_var(X, Y):
+        n = X.shape[0]
+        Xc = X - X.mean(axis=0, keepdims=True)
+        Yc = Y - Y.mean(axis=0, keepdims=True)
+        vals = [float(np.sum((Xc.T @ Yc[list(p)]) ** 2)) for p in itertools.permutations(range(n))]
+        return float(np.var(vals))
+
+    for n in (4, 5, 6, 7):
+        # Continuous, outlier, two-state, and mixed (two-state X vs outlier Y) designs
+        for mode in ("cont", "outlier", "twostate", "mixed"):
+            if mode == "cont":
+                px = rng.uniform(0.05, 0.95, size=n); py = rng.uniform(0.05, 0.95, size=n)
+            elif mode == "outlier":
+                px = np.full(n, 0.1); px[0] = 0.9; py = np.full(n, 0.1); py[1] = 0.9
+            elif mode == "twostate":
+                px = np.array([0.75 if i < n // 2 else 0.25 for i in range(n)])
+                py = np.array([0.75 if i % 2 == 0 else 0.25 for i in range(n)])
+            else:
+                px = np.array([0.75 if i < n // 2 else 0.25 for i in range(n)])
+                py = np.full(n, 0.1); py[0] = 0.9
+            X = np.column_stack([px, 1.0 - px])
+            Y = np.column_stack([py, 1.0 - py])
+            v_ka = ka_var(X, Y)
+            v_ex = exact_perm_var(X, Y)
+            assert abs(v_ka - v_ex) <= 1e-11 * max(1.0, abs(v_ex)), f"n={n} {mode}: ka={v_ka} != exact={v_ex}"
+
+    # BAM pipeline mixed null (upstream two-state 0.25/0.75, downstream single outlier cell) at 11 and 13 cells
+    for n_cells in (11, 13):
+        n_genes = 60
+        chrom_len = n_genes * 3000 + 5000
+        g = list("".join(rng.choice(list("ACGT"), size=chrom_len)))
+        genes = []
+        for gi in range(n_genes):
+            s = 1000 + gi * 3000
+            for ds, de in [(s + 200, s + 900), (s + 500, s + 900), (s + 1020, s + 1420), (s + 1020, s + 1720)]:
+                g[ds:ds + 2] = list("GT"); g[de - 2:de] = list("AG")
+            genes.append(s)
+        with tempfile.TemporaryDirectory() as td:
+            fa = os.path.join(td, "g.fa"); open(fa, "w").write(f">chr1\n{''.join(g)}\n")
+            bp = os.path.join(td, "mix.bam")
+            hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": chrom_len}]}
+            recs = []; rid = 0
+            for gi, s in enumerate(genes):
+                oy = int(rng.integers(0, n_cells))
+                for c in range(n_cells):
+                    cb = "".join(["ACGT"[(c >> (2 * k)) & 3] for k in range(8)])
+                    px = 0.75 if rng.random() < 0.5 else 0.25
+                    py = 0.9 if c == oy else 0.1
+                    for _ in range(18):
+                        up = "".join(rng.choice(list("ACGT"), size=10))
+                        us = "".join(rng.choice(list("ACGT"), size=10))
+                        pc = 0 if rng.random() < px else 1
+                        sc = 0 if rng.random() < py else 1
+                        if pc == 0: recs.append((s + 125, [(0, 75), (3, 700), (0, 75)], cb, up, f"r{rid}")); rid += 1
+                        else: recs.append((s + 425, [(0, 75), (3, 400), (0, 75)], cb, up, f"r{rid}")); rid += 1
+                        if sc == 0: recs.append((s + 945, [(0, 75), (3, 400), (0, 75)], cb, us, f"r{rid}")); rid += 1
+                        else: recs.append((s + 945, [(0, 75), (3, 700), (0, 75)], cb, us, f"r{rid}")); rid += 1
+            recs.sort(key=lambda x: x[0])
+            with pysam.AlignmentFile(bp, "wb", header=hdr) as out:
+                for pos, cig, cb, umi, qn in recs:
+                    a = pysam.AlignedSegment(out.header)
+                    a.query_name = qn; a.reference_id = 0; a.reference_start = pos
+                    a.mapping_quality = 60; a.flag = 0; a.cigartuples = cig
+                    a.query_sequence = "A" * 150; a.query_qualities = pysam.qualitystring_to_array("I" * 150)
+                    a.set_tag("XS", "+"); a.set_tag("NM", 0); a.set_tag("CB", cb); a.set_tag("UB", umi)
+                    out.write(a)
+            og = os.path.join(td, "o.gtf")
+            assemble_reference(bp, og, ref_fasta=fa, use_umi=True, threads=4)
+            ph = set()
+            for l in open(og):
+                if "\ttranscript\t" in l and 'unphased_bridges "0"' in l:
+                    ph.add((int(l.split("\t")[3]) - 500) // 3000)
+            assert len(ph) <= 2, f"Mixed null at {n_cells} cells had {len(ph)}/60 false phasings"

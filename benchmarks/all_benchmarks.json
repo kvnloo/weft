@@ -1,5 +1,5 @@
 {
-  "version": "0.7.0",
+  "version": "0.8.0",
   "hardware": "32-vCPU x86_64 + NVIDIA H100 80GB",
   "incumbent_versions": {
     "StringTie": "3.0.3",
@@ -405,37 +405,37 @@
         "query_mrnas": 53,
         "ref_mrnas": 69,
         "base": {
-          "sens": 83.5,
+          "sens": 83.1,
           "prec": 100.0,
-          "f1": 91.01
+          "f1": 90.77
         },
         "exon": {
-          "sens": 73.0,
-          "prec": 92.1,
-          "f1": 81.45
+          "sens": 74.1,
+          "prec": 93.0,
+          "f1": 82.48
         },
         "intron": {
-          "sens": 93.9,
+          "sens": 93.0,
           "prec": 100.0,
-          "f1": 96.85
+          "f1": 96.37
         },
         "intron_chain": {
-          "sens": 31.1,
-          "prec": 40.4,
-          "f1": 35.15
+          "sens": 32.8,
+          "prec": 42.6,
+          "f1": 37.06
         },
         "transcript": {
-          "sens": 36.2,
-          "prec": 47.2,
-          "f1": 40.97
+          "sens": 37.7,
+          "prec": 49.1,
+          "f1": 42.65
         },
         "locus": {
           "sens": 94.4,
           "prec": 94.4,
           "f1": 94.4
         },
-        "sec": 0.35,
-        "peak_ram_mb": 66.3
+        "sec": 0.39,
+        "peak_ram_mb": 151.5
       },
       "StringTie_3.0.3": {
         "sec": 0.054,
@@ -476,17 +476,17 @@
     },
     "ref_long_ont": {
       "WEFT": {
-        "query_mrnas": 57,
+        "query_mrnas": 61,
         "ref_mrnas": 69,
         "base": {
-          "sens": 81.3,
+          "sens": 88.5,
           "prec": 100.0,
-          "f1": 89.69
+          "f1": 93.9
         },
         "exon": {
-          "sens": 74.1,
-          "prec": 89.3,
-          "f1": 80.99
+          "sens": 75.7,
+          "prec": 88.9,
+          "f1": 81.77
         },
         "intron": {
           "sens": 85.1,
@@ -494,14 +494,14 @@
           "f1": 88.6
         },
         "intron_chain": {
-          "sens": 55.7,
+          "sens": 59.0,
           "prec": 66.7,
-          "f1": 60.71
+          "f1": 62.61
         },
         "transcript": {
-          "sens": 58.0,
-          "prec": 70.2,
-          "f1": 63.52
+          "sens": 62.3,
+          "prec": 70.5,
+          "f1": 66.15
         },
         "locus": {
           "sens": 100.0,
@@ -509,7 +509,7 @@
           "f1": 100.0
         },
         "sec": 0.22,
-        "peak_ram_mb": 57.5
+        "peak_ram_mb": 138.8
       },
       "StringTie_3.0.3_L": {
         "sec": 0.045,
@@ -586,40 +586,40 @@
     },
     "ref_hybrid": {
       "WEFT": {
-        "query_mrnas": 66,
+        "query_mrnas": 69,
         "ref_mrnas": 69,
         "base": {
-          "sens": 90.5,
+          "sens": 98.2,
           "prec": 100.0,
-          "f1": 95.01
+          "f1": 99.09
         },
         "exon": {
-          "sens": 79.9,
-          "prec": 89.5,
-          "f1": 84.43
+          "sens": 81.0,
+          "prec": 88.4,
+          "f1": 84.54
         },
         "intron": {
           "sens": 95.6,
-          "prec": 94.8,
-          "f1": 95.2
+          "prec": 95.6,
+          "f1": 95.6
         },
         "intron_chain": {
-          "sens": 60.7,
-          "prec": 61.7,
-          "f1": 61.2
+          "sens": 63.9,
+          "prec": 61.9,
+          "f1": 62.88
         },
         "transcript": {
-          "sens": 62.3,
+          "sens": 65.2,
           "prec": 65.2,
-          "f1": 63.72
+          "f1": 65.2
         },
         "locus": {
           "sens": 100.0,
           "prec": 100.0,
           "f1": 100.0
         },
-        "sec": 0.59,
-        "peak_ram_mb": 67.5
+        "sec": 0.68,
+        "peak_ram_mb": 152.0
       },
       "StringTie_3.0.3_mix": {
         "sec": 0.086,
@@ -668,7 +668,7 @@
         "f1": 48.6,
         "chimera_pct": 22.45,
         "redundancy": 1.63,
-        "sec": 0.81,
+        "sec": 0.79,
         "peak_ram_mb": 298.7,
         "stranded": "reverse"
       },
@@ -702,7 +702,7 @@
     "dataset": "SRR12961088 (Real ONT MinION Direct RNA, Lexogen SIRV Mix E2)",
     "primary_mapped_reads": 837999,
     "WEFT": {
-      "query_mrnas": 80,
+      "query_mrnas": 79,
       "ref_mrnas": 69,
       "base": {
         "sens": 74.8,
@@ -711,8 +711,8 @@
       },
       "exon": {
         "sens": 56.1,
-        "prec": 60.3,
-        "f1": 58.12
+        "prec": 61.0,
+        "f1": 58.45
       },
       "intron": {
         "sens": 70.2,
@@ -721,21 +721,21 @@
       },
       "intron_chain": {
         "sens": 41.0,
-        "prec": 36.2,
-        "f1": 38.45
+        "prec": 36.8,
+        "f1": 38.79
       },
       "transcript": {
         "sens": 37.7,
-        "prec": 32.5,
-        "f1": 34.91
+        "prec": 32.9,
+        "f1": 35.14
       },
       "locus": {
         "sens": 72.2,
         "prec": 44.8,
         "f1": 55.29
       },
-      "sec": 18.02,
-      "peak_ram_mb": 427.4
+      "sec": 19.05,
+      "peak_ram_mb": 565.2
     },
     "StringTie_3.0.3_L": {
       "sec": 11.617,
@@ -812,7 +812,7 @@
     "dataset": "Human GRCh38 chr22 (35 complex multi-isoform genes, 158 protein-coding isoforms)",
     "ref_short_pe": {
       "WEFT": {
-        "query_mrnas": 128,
+        "query_mrnas": 130,
         "ref_mrnas": 158,
         "base": {
           "sens": 95.5,
@@ -820,9 +820,9 @@
           "f1": 97.22
         },
         "exon": {
-          "sens": 82.5,
+          "sens": 82.7,
           "prec": 95.3,
-          "f1": 88.44
+          "f1": 88.55
         },
         "intron": {
           "sens": 97.5,
@@ -830,22 +830,22 @@
           "f1": 98.05
         },
         "intron_chain": {
-          "sens": 48.1,
-          "prec": 59.4,
-          "f1": 53.16
+          "sens": 48.7,
+          "prec": 59.2,
+          "f1": 53.44
         },
         "transcript": {
-          "sens": 48.1,
-          "prec": 59.4,
-          "f1": 53.16
+          "sens": 48.7,
+          "prec": 59.2,
+          "f1": 53.44
         },
         "locus": {
           "sens": 97.6,
           "prec": 93.2,
           "f1": 95.35
         },
-        "sec": 0.62,
-        "peak_ram_mb": 140.7
+        "sec": 0.69,
+        "peak_ram_mb": 232.0
       },
       "StringTie_3.0.3": {
         "sec": 0.174,
@@ -886,17 +886,17 @@
     },
     "ref_long_ont": {
       "WEFT": {
-        "query_mrnas": 159,
+        "query_mrnas": 160,
         "ref_mrnas": 158,
         "base": {
-          "sens": 99.0,
+          "sens": 99.7,
           "prec": 100.0,
-          "f1": 99.5
+          "f1": 99.85
         },
         "exon": {
-          "sens": 86.3,
+          "sens": 86.8,
           "prec": 96.8,
-          "f1": 91.25
+          "f1": 91.53
         },
         "intron": {
           "sens": 99.1,
@@ -904,22 +904,22 @@
           "f1": 99.2
         },
         "intron_chain": {
-          "sens": 87.3,
-          "prec": 86.8,
-          "f1": 87.05
+          "sens": 89.2,
+          "prec": 88.1,
+          "f1": 88.65
         },
         "transcript": {
-          "sens": 87.3,
-          "prec": 86.8,
-          "f1": 87.05
+          "sens": 89.2,
+          "prec": 88.1,
+          "f1": 88.65
         },
         "locus": {
           "sens": 100.0,
           "prec": 100.0,
           "f1": 100.0
         },
-        "sec": 0.49,
-        "peak_ram_mb": 107.0
+        "sec": 0.48,
+        "peak_ram_mb": 189.8
       },
       "StringTie_3.0.3_L": {
         "sec": 0.121,
@@ -996,17 +996,17 @@
     },
     "ref_hybrid": {
       "WEFT": {
-        "query_mrnas": 164,
+        "query_mrnas": 165,
         "ref_mrnas": 158,
         "base": {
-          "sens": 99.3,
+          "sens": 100.0,
           "prec": 99.1,
-          "f1": 99.2
+          "f1": 99.55
         },
         "exon": {
-          "sens": 86.5,
+          "sens": 87.0,
           "prec": 95.4,
-          "f1": 90.73
+          "f1": 91.01
         },
         "intron": {
           "sens": 99.5,
@@ -1014,22 +1014,22 @@
           "f1": 98.85
         },
         "intron_chain": {
-          "sens": 87.3,
-          "prec": 84.1,
-          "f1": 85.67
+          "sens": 88.6,
+          "prec": 84.8,
+          "f1": 86.66
         },
         "transcript": {
-          "sens": 87.3,
-          "prec": 84.1,
-          "f1": 85.67
+          "sens": 88.6,
+          "prec": 84.8,
+          "f1": 86.66
         },
         "locus": {
           "sens": 100.0,
           "prec": 95.5,
           "f1": 97.7
         },
-        "sec": 0.7,
-        "peak_ram_mb": 146.2
+        "sec": 0.75,
+        "peak_ram_mb": 235.8
       },
       "StringTie_3.0.3_mix": {
         "sec": 0.239,
@@ -1074,12 +1074,12 @@
         "ref_tx_recalled_85pct": 64,
         "n_ref_tx": 158,
         "sens": 40.51,
-        "prec": 81.4,
+        "prec": 81.37,
         "f1": 54.09,
         "chimera_pct": 4.9,
         "redundancy": 1.59,
-        "sec": 1.18,
-        "peak_ram_mb": 341.2,
+        "sec": 1.12,
+        "peak_ram_mb": 341.3,
         "stranded": "reverse"
       },
       "RNA_Bloom_2.0.1": {
@@ -1112,7 +1112,7 @@
     "dataset": "Real S. pombe NovaSeq 6000 Paired-End (SRR24726866, 1M pairs ref / 500K pairs de novo, Ensembl 59)",
     "ref_short_pe": {
       "WEFT": {
-        "query_mrnas": 3527,
+        "query_mrnas": 3517,
         "ref_mrnas": 7071,
         "base": {
           "sens": 48.2,
@@ -1121,31 +1121,31 @@
         },
         "exon": {
           "sens": 40.6,
-          "prec": 60.3,
-          "f1": 48.53
+          "prec": 60.4,
+          "f1": 48.56
         },
         "intron": {
           "sens": 85.8,
-          "prec": 92.6,
-          "f1": 89.07
+          "prec": 92.7,
+          "f1": 89.12
         },
         "intron_chain": {
           "sens": 68.7,
-          "prec": 70.6,
-          "f1": 69.64
+          "prec": 70.7,
+          "f1": 69.69
         },
         "transcript": {
-          "sens": 34.6,
-          "prec": 69.3,
-          "f1": 46.16
+          "sens": 34.5,
+          "prec": 69.4,
+          "f1": 46.09
         },
         "locus": {
           "sens": 38.9,
-          "prec": 76.3,
-          "f1": 51.53
+          "prec": 76.2,
+          "f1": 51.51
         },
-        "sec": 4.02,
-        "peak_ram_mb": 167.7
+        "sec": 3.49,
+        "peak_ram_mb": 285.5
       },
       "StringTie_3.0.3": {
         "sec": 2.736,
@@ -1194,8 +1194,8 @@
         "f1": 32.67,
         "chimera_pct": 4.53,
         "redundancy": 6.72,
-        "sec": 22.64,
-        "peak_ram_mb": 1629.0,
+        "sec": 24.67,
+        "peak_ram_mb": 1629.2,
         "stranded": "unstranded"
       },
       "RNA_Bloom_2.0.1": {
@@ -1277,12 +1277,12 @@
   "real_drosophila_DRR051048": {
     "dataset": "Real Drosophila melanogaster HiSeq 2500 Paired-End (DRR051048, 1M pairs, BDGP6.46 Ensembl 112)",
     "WEFT": {
-      "query_mrnas": 6565,
+      "query_mrnas": 6569,
       "ref_mrnas": 39452,
       "base": {
-        "sens": 23.9,
-        "prec": 94.9,
-        "f1": 38.18
+        "sens": 23.8,
+        "prec": 94.8,
+        "f1": 38.05
       },
       "exon": {
         "sens": 20.5,
@@ -1301,16 +1301,16 @@
       },
       "transcript": {
         "sens": 8.9,
-        "prec": 53.4,
-        "f1": 15.26
+        "prec": 53.3,
+        "f1": 15.25
       },
       "locus": {
         "sens": 14.6,
-        "prec": 53.5,
-        "f1": 22.94
+        "prec": 53.6,
+        "f1": 22.95
       },
-      "sec": 6.81,
-      "peak_ram_mb": 214.8
+      "sec": 5.87,
+      "peak_ram_mb": 319.7
     },
     "StringTie_3.0.3": {
       "sec": 3.626,
@@ -1355,37 +1355,37 @@
       "query_mrnas": 22,
       "ref_mrnas": 54,
       "base": {
-        "sens": 28.5,
-        "prec": 89.4,
-        "f1": 43.22
+        "sens": 29.4,
+        "prec": 88.0,
+        "f1": 44.07
       },
       "exon": {
-        "sens": 26.5,
-        "prec": 60.3,
-        "f1": 36.82
+        "sens": 25.9,
+        "prec": 57.1,
+        "f1": 35.64
       },
       "intron": {
         "sens": 36.0,
-        "prec": 76.9,
-        "f1": 49.04
+        "prec": 74.1,
+        "f1": 48.46
       },
       "intron_chain": {
         "sens": 6.4,
-        "prec": 15.8,
-        "f1": 9.11
+        "prec": 15.0,
+        "f1": 8.97
       },
       "transcript": {
-        "sens": 9.3,
-        "prec": 22.7,
-        "f1": 13.19
+        "sens": 7.4,
+        "prec": 18.2,
+        "f1": 10.52
       },
       "locus": {
-        "sens": 21.7,
-        "prec": 29.4,
-        "f1": 24.97
+        "sens": 17.4,
+        "prec": 23.5,
+        "f1": 20.0
       },
-      "sec": 0.21,
-      "peak_ram_mb": 61.8
+      "sec": 0.2,
+      "peak_ram_mb": 142.2
     },
     "StringTie_3.0.3_L": {
       "sec": 0.285,
@@ -1461,7 +1461,7 @@
   "real_arabidopsis_DRR016125": {
     "dataset": "Real Arabidopsis thaliana HiSeq 2500 Paired-End (DRR016125, 500K pairs, TAIR10 Ensembl Plants 59)",
     "WEFT": {
-      "query_mrnas": 6605,
+      "query_mrnas": 6609,
       "ref_mrnas": 53761,
       "base": {
         "sens": 9.3,
@@ -1493,8 +1493,8 @@
         "prec": 32.2,
         "f1": 10.95
       },
-      "sec": 3.03,
-      "peak_ram_mb": 136.0
+      "sec": 2.88,
+      "peak_ram_mb": 236.3
     },
     "StringTie_3.0.3": {
       "sec": 1.811,
@@ -1665,55 +1665,59 @@
     "datasets": {
       "human_grch38_chr22_ont": {
         "n_contigs": 136,
-        "ref_tx_recalled_85pct": 134,
+        "ref_tx_recalled_85pct": 135,
         "n_ref_tx": 158,
-        "sens": 84.81,
+        "sens": 85.44,
         "prec": 100.0,
-        "f1": 91.78,
+        "f1": 92.15,
         "chimera_pct": 0.0,
         "redundancy": 1.01,
         "isoform_exact_95pct_lt12bp_indel": 134,
-        "sec": 2.29,
-        "peak_ram_mb": 239.8
+        "sec": 3.53,
+        "peak_ram_mb": 332.5,
+        "isoform_exact": "137/158"
       },
       "lexogen_sirv_69_ont": {
-        "n_contigs": 54,
+        "n_contigs": 55,
         "ref_tx_recalled_85pct": 51,
         "n_ref_tx": 69,
         "sens": 73.91,
         "prec": 100.0,
         "f1": 85.0,
         "chimera_pct": 0.0,
-        "redundancy": 1.06,
+        "redundancy": 1.08,
         "isoform_exact_95pct_lt12bp_indel": 49,
-        "sec": 1.02,
-        "peak_ram_mb": 130.1
+        "sec": 0.98,
+        "peak_ram_mb": 209.4,
+        "isoform_exact": "56/69"
       },
       "real_minion_50k_stratified_SRR12961088": {
-        "n_contigs": 99,
-        "ref_tx_recalled_85pct": 19,
+        "n_contigs": 92,
+        "ref_tx_recalled_85pct": 18,
         "n_ref_tx": 69,
-        "sens": 27.54,
-        "prec": 24.24,
-        "f1": 25.78,
-        "chimera_pct": 5.05,
-        "redundancy": 5.21,
+        "sens": 26.09,
+        "prec": 30.43,
+        "f1": 28.09,
+        "chimera_pct": 0.0,
+        "redundancy": 5.11,
         "isoform_exact_95pct_lt12bp_indel": 0,
-        "sec": 15.39,
-        "peak_ram_mb": 720.7
+        "sec": 15.94,
+        "peak_ram_mb": 841.9,
+        "isoform_exact": "0/69"
       },
       "real_minion_full_838k_SRR12961088": {
-        "n_contigs": 328,
-        "ref_tx_recalled_85pct": 11,
+        "n_contigs": 242,
+        "ref_tx_recalled_85pct": 33,
         "n_ref_tx": 69,
-        "sens": 15.94,
-        "prec": 5.79,
-        "f1": 8.5,
-        "chimera_pct": 30.18,
-        "redundancy": 29.82,
+        "sens": 47.83,
+        "prec": 14.05,
+        "f1": 21.72,
+        "chimera_pct": 0.41,
+        "redundancy": 7.33,
         "isoform_exact_95pct_lt12bp_indel": 1,
-        "sec": 166.85,
-        "peak_ram_mb": 6112.2
+        "sec": 248.98,
+        "peak_ram_mb": 6663.4,
+        "isoform_exact": "0/69"
       }
     }
   },
