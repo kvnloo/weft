@@ -14,6 +14,10 @@ It can also write a per-cell isoform matrix (`--cell-matrix`) and annotate *de n
 
 > The linked PDF describes the v0.2.0 architecture; this README reflects v0.8.0.
 
+## Known issues (0.8.0)
+
+- **Reverse-complement asymmetry (unstranded modes):** Stranded libraries are directional by design, while unstranded modes are not yet exactly reverse-complement invariant. On MinION 50K unstranded long-read de novo (RC reads), 175 of 175 canonical contigs differ at exact base level (SIRV F1 28.09 to 23.89); on *S. pombe* 100K PE unstranded short-read de novo (RC + mate swap), 286 of 4,089 contigs differ (93.01% exact); and on mirrored reference-guided *S. pombe* 1M PE, 17 of 2,466 intron chains (99.31%) and 241 of 3,632 exon boundaries (93.36%) differ.
+
 ## What's new in v0.8.0
 
 - **100% zero-RNG architecture across every pipeline:** replaced Pass-1 reservoir sampling with exact length histograms (`weft_bam_ref.hpp`, `weft_core.cpp`), hash-randomized long-read minimizer indexing with canonical Bresenham length-stratified stride and zero-hash LR error calibration (`weft_denovo_lr.hpp`), and Monte Carlo cross-cell permutations with a finite-sample Beta stratified covariance test (`weft_core.cpp`, `cross_cell.py`, preserving full phasing power down to 6–8 cells). Eliminates all pseudo-random draws across WEFT (`0%` call flips across 6 Pass-0 hash salts on real MinION 50K & 100K) while nearly tripling full 838K real MinION direct-RNA *de novo* F1 (**8.50 → 21.72**, sensitivity 15.9% → **47.8%**, chimera 30.18% → **0.41%**) and lifting chr22 ONT *de novo* **91.78 → 92.15** (50K MinION scores **28.09** at **0.00%** chimera, within the `22.1–28.1` spread of equivalent strides).
