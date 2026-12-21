@@ -1,5 +1,6 @@
 """Native UMI Consensus-Union Lift & Adaptive PCR Jackpot Defense for WEFT."""
 from __future__ import annotations
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 import math
@@ -59,6 +60,9 @@ def umi_consensus_union(
     n_merged = 0
     n_final_mols = 0
 
+    def _path_rank_key(path: Tuple[int, ...], count: int) -> Tuple[int, int, Tuple[int, ...]]:
+        return (-count, -len(path), path)
+
     def _cluster_dominant_path(reads: List[dict]) -> Tuple[int, ...]:
         counts: Dict[Tuple[int, ...], int] = defaultdict(int)
         for r in reads:
@@ -67,7 +71,7 @@ def umi_consensus_union(
                 counts[p] += 1
         if not counts:
             return ()
-        return min(counts.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))[0]
+        return min(counts.items(), key=lambda kv: _path_rank_key(kv[0], kv[1]))[0]
 
     for cid, umap in by_cell.items():
         n_raw_umis += len(umap)
@@ -110,14 +114,16 @@ def umi_consensus_union(
         w_mult = (-math.log(1.0 - f_occ) / f_occ) if f_occ > 1e-6 else 1.0
 
         for u, reads in active_parents.items():
-            # Build a pairwise mutually compatible union anchored at dom_p so two mutually
-            # exclusive extensions sharing a short anchor cannot stitch into a chimeric isoform.
+            # Build a pairwise mutually compatible union anchored at dom_p using sorted
+            # disjoint merged intervals so mutually exclusive extensions cannot stitch
+            # into a chimeric isoform while staying O(P log P) on degenerate UMIs.
             by_path: Dict[Tuple[int, ...], List[dict]] = {}
+            empty_reads: List[dict] = []
             for r in reads:
-                rp = r["path"]
-                if not rp:
+                p = tuple(int(node) for node in r["path"])
+                if not p:
+                    empty_reads.append(r)
                     continue
-                p = tuple(int(node) for node in rp)
                 bucket = by_path.get(p)
                 if bucket is None:
                     by_path[p] = [r]
@@ -125,30 +131,42 @@ def umi_consensus_union(
                     bucket.append(r)
             if not by_path:
                 continue
-            if len(by_path) == 1:
-                dom_p, compat_reads = next(iter(by_path.items()))
-                if len(dom_p) <= 1 or all(dom_p[i] < dom_p[i + 1] for i in range(len(dom_p) - 1)):
-                    stitched = dom_p
+            ordered = sorted(by_path.keys(), key=lambda pk: _path_rank_key(pk, len(by_path[pk])))
+            # Each entry is (lo, hi, sorted_unique_nodes) with strictly separated spans.
+            intervals: List[Tuple[int, int, Tuple[int, ...]]] = []
+            iv_ends: List[int] = []
+            compat_reads: List[dict] = list(empty_reads)
+            for p in ordered:
+                p_lo, p_hi = p[0], p[-1]
+                idx = bisect_left(iv_ends, p_lo)
+                end_idx = idx
+                compatible = True
+                while end_idx < len(intervals) and intervals[end_idx][0] <= p_hi:
+                    iv_lo, iv_hi, iv_nodes = intervals[end_idx]
+                    ov_lo = p_lo if p_lo >= iv_lo else iv_lo
+                    ov_hi = p_hi if p_hi <= iv_hi else iv_hi
+                    a = bisect_left(iv_nodes, ov_lo)
+                    b = bisect_right(iv_nodes, ov_hi)
+                    if tuple(x for x in p if ov_lo <= x <= ov_hi) != iv_nodes[a:b]:
+                        compatible = False
+                        break
+                    end_idx += 1
+                if not compatible:
+                    continue
+                compat_reads.extend(by_path[p])
+                if idx == end_idx:
+                    p_nodes = p if (len(p) <= 1 or all(p[i] < p[i + 1] for i in range(len(p) - 1))) else tuple(sorted(set(p)))
+                    intervals.insert(idx, (p_lo, p_hi, p_nodes))
+                    iv_ends.insert(idx, p_hi)
                 else:
-                    stitched = tuple(sorted(set(dom_p)))
-            else:
-                ordered = sorted(by_path.keys(), key=lambda pk: (-len(by_path[pk]), -len(pk), pk))
-                dom_p = ordered[0]
-                accepted_paths: List[Tuple[int, ...]] = [dom_p]
-                compat_reads = list(by_path[dom_p])
-                for p in ordered[1:]:
-                    ok = True
-                    for ap in accepted_paths:
-                        if not _paths_compatible(p, ap):
-                            ok = False
-                            break
-                    if ok:
-                        accepted_paths.append(p)
-                        compat_reads.extend(by_path[p])
-                union_nodes: set[int] = set()
-                for ap in accepted_paths:
-                    union_nodes.update(ap)
-                stitched = tuple(sorted(union_nodes))
+                    merged_lo = p_lo if p_lo < intervals[idx][0] else intervals[idx][0]
+                    merged_hi = p_hi if p_hi > intervals[end_idx - 1][1] else intervals[end_idx - 1][1]
+                    merged_set = set(p)
+                    for k in range(idx, end_idx):
+                        merged_set.update(intervals[k][2])
+                    intervals[idx:end_idx] = [(merged_lo, merged_hi, tuple(sorted(merged_set)))]
+                    iv_ends[idx:end_idx] = [merged_hi]
+            stitched = tuple(node for _, _, iv_nodes in intervals for node in iv_nodes)
             n_copies = len(compat_reads)
             base_err = float(np.median([r.get("err_rate", 0.005) for r in compat_reads]))
             eff_err = max(1e-6, base_err ** min(n_copies, 3))

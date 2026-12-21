@@ -1,12 +1,14 @@
-"""Regression tests for pairwise mutual compatibility and case-insensitive UMI clustering."""
+"""Regression tests for pairwise-compatible UMI stitching and case-insensitive clustering."""
 from __future__ import annotations
+
+import random
+
+import numpy as np
 
 from weft.umi import _paths_compatible, umi_consensus_union
 
 
-def test_umi_consensus_union_prevents_chimeric_alternative_exon_stitching() -> None:
-    # Both (1, 2, 3, 5) and (1, 2, 4, 5) are compatible with short anchor (1, 2),
-    # yet mutually incompatible on [1, 5] (mutually exclusive exons 3 vs 4).
+def test_umi_union_does_not_stitch_mutually_exclusive_extensions_under_short_anchor() -> None:
     reads = [
         {"umi": "ACGTACGT", "path": (1, 2), "cell_id": 0},
         {"umi": "ACGTACGT", "path": (1, 2), "cell_id": 0},
@@ -17,33 +19,100 @@ def test_umi_consensus_union_prevents_chimeric_alternative_exon_stitching() -> N
     ]
     meus_fwd, _ = umi_consensus_union(reads, umi_len=8)
     meus_rev, _ = umi_consensus_union(list(reversed(reads)), umi_len=8)
-
     assert len(meus_fwd) == 1 and len(meus_rev) == 1
     assert meus_fwd[0].path == (1, 2, 3, 5)
     assert meus_rev[0].path == (1, 2, 3, 5)
-    assert not (3 in meus_fwd[0].path and 4 in meus_fwd[0].path)
 
 
-def test_umi_consensus_union_stitches_mutually_compatible_fragments() -> None:
+def test_umi_union_stitches_mutually_compatible_fragments() -> None:
     reads = [
-        {"umi": "TTTTTTTT", "path": (1, 2), "cell_id": 1},
-        {"umi": "TTTTTTTT", "path": (1, 2, 3), "cell_id": 1},
-        {"umi": "TTTTTTTT", "path": (3, 4, 6), "cell_id": 1},
+        {"umi": "ACGTACGT", "path": (1, 2, 3), "cell_id": 0},
+        {"umi": "ACGTACGT", "path": (1, 2, 3), "cell_id": 0},
+        {"umi": "ACGTACGT", "path": (2, 3, 4, 5), "cell_id": 0},
+        {"umi": "ACGTACGT", "path": (5, 6), "cell_id": 0},
     ]
     meus, _ = umi_consensus_union(reads, umi_len=8)
     assert len(meus) == 1
-    assert meus[0].path == (1, 2, 3, 4, 6)
-    assert all(_paths_compatible(tuple(r["path"]), meus[0].path) for r in reads)
+    assert meus[0].path == (1, 2, 3, 4, 5, 6)
 
 
-def test_umi_consensus_union_normalizes_lowercase_umis_and_satellites() -> None:
-    upper = [{"umi": "ACGTACGT", "path": (1, 2, 3), "cell_id": 0}] * 25 + [
+def test_umi_clustering_is_case_insensitive_for_hamming1_and_mixed_case() -> None:
+    upper = [{"umi": "ACGTACGT", "path": (1, 2, 3), "cell_id": 0} for _ in range(20)] + [
         {"umi": "ACGTACGA", "path": (1, 2, 3), "cell_id": 0}
     ]
     lower = [{"umi": r["umi"].lower(), "path": r["path"], "cell_id": r["cell_id"]} for r in upper]
-    meus_u, st_u = umi_consensus_union(upper, umi_len=8, eps_umi=0.005)
-    meus_l, st_l = umi_consensus_union(lower, umi_len=8, eps_umi=0.005)
-    assert st_l == st_u
-    assert st_l["n_merged_satellites"] == 1
-    assert len(meus_l) == len(meus_u) == 1
-    assert meus_l[0].path == meus_u[0].path == (1, 2, 3)
+    mixed = [{"umi": "acgtacgt", "path": (1, 2, 3), "cell_id": 0} for _ in range(10)] + [
+        {"umi": "ACGTACGT", "path": (1, 2, 3), "cell_id": 0} for _ in range(10)
+    ] + [{"umi": "acgtacga", "path": (1, 2, 3), "cell_id": 0}]
+
+    meus_u, stats_u = umi_consensus_union(upper, umi_len=8)
+    meus_l, stats_l = umi_consensus_union(lower, umi_len=8)
+    meus_m, stats_m = umi_consensus_union(mixed, umi_len=8)
+
+    assert stats_u["n_merged_satellites"] == 1
+    assert stats_l == stats_u
+    assert stats_m == stats_u
+    assert len(meus_u) == len(meus_l) == len(meus_m) == 1
+    assert meus_u[0].path == meus_l[0].path == meus_m[0].path == (1, 2, 3)
+
+
+def test_umi_numpy_array_paths_including_zero_node() -> None:
+    reads = [
+        {"umi": "ACGTACGT", "path": np.array([0]), "cell_id": 0},
+        {"umi": "ACGTACGT", "path": np.array([0]), "cell_id": 0},
+        {"umi": "TTTTTTTT", "path": np.array([1, 2, 3]), "cell_id": 0},
+        {"umi": "TTTTTTTT", "path": np.array([2, 3, 4]), "cell_id": 0},
+    ]
+    meus, _ = umi_consensus_union(reads, umi_len=8)
+    paths = sorted(m.path for m in meus)
+    assert paths == [(0,), (1, 2, 3, 4)]
+
+
+def test_umi_count_ties_are_order_invariant() -> None:
+    reads = [
+        {"umi": "ACGTACGT", "path": (1, 2, 4, 5), "cell_id": 0},
+        {"umi": "ACGTACGT", "path": (1, 2, 3, 5), "cell_id": 0},
+    ]
+    m_fwd, _ = umi_consensus_union(reads, umi_len=8)
+    m_rev, _ = umi_consensus_union(list(reversed(reads)), umi_len=8)
+    assert m_fwd[0].path == m_rev[0].path == (1, 2, 3, 5)
+
+
+def test_umi_preserves_empty_path_reads_in_copy_count_and_err_rate() -> None:
+    reads = [
+        {"umi": "ACGTACGT", "path": (1, 2, 3), "cell_id": 0, "err_rate": 0.1},
+        {"umi": "ACGTACGT", "path": (), "cell_id": 0, "err_rate": 0.1},
+        {"umi": "ACGTACGT", "path": (), "cell_id": 0, "err_rate": 0.1},
+    ]
+    meus, _ = umi_consensus_union(reads, umi_len=8)
+    assert len(meus) == 1
+    assert meus[0].path == (1, 2, 3)
+    assert np.isclose(meus[0].err_rate, 1e-3)
+
+
+def test_umi_interval_merge_matches_pairwise_reference_on_degenerate_clusters() -> None:
+    rng = random.Random(42)
+    for _ in range(200):
+        reads = []
+        for _r in range(rng.randint(3, 18)):
+            lo = rng.randint(0, 12)
+            hi = rng.randint(lo, 15)
+            inner = sorted(rng.sample(range(lo + 1, hi), rng.randint(0, max(0, hi - lo - 1)))) if hi > lo + 1 else []
+            p = (lo,) if lo == hi else (lo, *inner, hi)
+            reads.append({"umi": "", "path": p, "cell_id": 0})
+        by_p: dict[tuple[int, ...], int] = {}
+        for r in reads:
+            by_p[r["path"]] = by_p.get(r["path"], 0) + 1
+        ordered = sorted(by_p.keys(), key=lambda pk: (-by_p[pk], -len(pk), pk))
+        acc = [ordered[0]]
+        for p in ordered[1:]:
+            if all(_paths_compatible(p, ap) for ap in acc):
+                acc.append(p)
+        expected = tuple(sorted({n for ap in acc for n in ap}))
+        meus, _ = umi_consensus_union(reads, umi_len=8)
+        assert len(meus) == 1 and meus[0].path == expected
+
+    big_reads = [{"umi": "NNNNNNNN", "path": (2 * i, 2 * i + 1), "cell_id": 0} for i in range(1000)]
+    meus_big, _ = umi_consensus_union(big_reads, umi_len=8)
+    assert len(meus_big) == 1
+    assert len(meus_big[0].path) == 2000
