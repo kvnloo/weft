@@ -51,7 +51,7 @@ def umi_consensus_union(
     """
     by_cell: Dict[int, Dict[str, List[dict]]] = defaultdict(lambda: defaultdict(list))
     for r in raw_reads:
-        by_cell[int(r.get("cell_id", 0))][str(r["umi"])].append(r)
+        by_cell[int(r.get("cell_id", 0))][str(r["umi"]).upper()].append(r)
 
     umi_space = float(4 ** min(umi_len, 12))
     meus: List[MEU] = []
@@ -62,12 +62,12 @@ def umi_consensus_union(
     def _cluster_dominant_path(reads: List[dict]) -> Tuple[int, ...]:
         counts: Dict[Tuple[int, ...], int] = defaultdict(int)
         for r in reads:
-            p = tuple(r["path"])
+            p = tuple(int(node) for node in r["path"])
             if p:
                 counts[p] += 1
         if not counts:
             return ()
-        return max(counts.items(), key=lambda kv: (kv[1], len(kv[0])))[0]
+        return min(counts.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))[0]
 
     for cid, umap in by_cell.items():
         n_raw_umis += len(umap)
@@ -110,19 +110,45 @@ def umi_consensus_union(
         w_mult = (-math.log(1.0 - f_occ) / f_occ) if f_occ > 1e-6 else 1.0
 
         for u, reads in active_parents.items():
-            # Keep only reads compatible with the cluster's dominant path before taking union
-            dom_p = _cluster_dominant_path(reads)
-            if not dom_p:
+            # Build a pairwise mutually compatible union anchored at dom_p so two mutually
+            # exclusive extensions sharing a short anchor cannot stitch into a chimeric isoform.
+            by_path: Dict[Tuple[int, ...], List[dict]] = {}
+            for r in reads:
+                rp = r["path"]
+                if not rp:
+                    continue
+                p = tuple(int(node) for node in rp)
+                bucket = by_path.get(p)
+                if bucket is None:
+                    by_path[p] = [r]
+                else:
+                    bucket.append(r)
+            if not by_path:
                 continue
-            compat_reads = [r for r in reads if _paths_compatible(tuple(r["path"]), dom_p)]
-            if not compat_reads:
-                compat_reads = reads
-            # Stitch compatible overlapping segments (guaranteed no conflicting alternative exons!)
-            union_nodes: set[int] = set()
-            for r in compat_reads:
-                for node in r["path"]:
-                    union_nodes.add(int(node))
-            stitched = tuple(sorted(union_nodes))
+            if len(by_path) == 1:
+                dom_p, compat_reads = next(iter(by_path.items()))
+                if len(dom_p) <= 1 or all(dom_p[i] < dom_p[i + 1] for i in range(len(dom_p) - 1)):
+                    stitched = dom_p
+                else:
+                    stitched = tuple(sorted(set(dom_p)))
+            else:
+                ordered = sorted(by_path.keys(), key=lambda pk: (-len(by_path[pk]), -len(pk), pk))
+                dom_p = ordered[0]
+                accepted_paths: List[Tuple[int, ...]] = [dom_p]
+                compat_reads = list(by_path[dom_p])
+                for p in ordered[1:]:
+                    ok = True
+                    for ap in accepted_paths:
+                        if not _paths_compatible(p, ap):
+                            ok = False
+                            break
+                    if ok:
+                        accepted_paths.append(p)
+                        compat_reads.extend(by_path[p])
+                union_nodes: set[int] = set()
+                for ap in accepted_paths:
+                    union_nodes.update(ap)
+                stitched = tuple(sorted(union_nodes))
             n_copies = len(compat_reads)
             base_err = float(np.median([r.get("err_rate", 0.005) for r in compat_reads]))
             eff_err = max(1e-6, base_err ** min(n_copies, 3))
