@@ -3225,7 +3225,7 @@ def test_v081_high_error_15pct_and_internal_at_tract_preservation():
 
 
 def test_v081_junk_5p_t_artifact_and_mixed_cdna_strand_rule():
-    """SIGT strand rule (|t_votes|*n_reads >= o_votes^2): a single spurious 5' T-rich artifact read
+    """Tail-strength strand rule (|t_votes|*n_reads >= o_votes^2): a single spurious 5' T-rich artifact read
     must NOT flip a sense-read contig antisense, while mixed-strand polyA/polyT cDNA and antisense
     poly(T)-headed first-strand cDNA both orient to true '+' sense, with 0 RC diffs up to strand."""
     rng = np.random.default_rng(8104)
@@ -3293,3 +3293,118 @@ def test_v081_junk_5p_t_artifact_and_mixed_cdna_strand_rule():
         assemble_denovo(fq_a, fa_a, threads=4, stranded="unstranded")
         sa = read_fa(fa_a)
         assert len(sa) == 12 and count_sense(sa, txs) == 12, f"Antisense poly(T) cDNA failed sense: {count_sense(sa, txs)}/{len(sa)}"
+
+
+def test_v082_flat_csr_thread_invariance_1_4_8():
+    """Parallel 64-shard flat-CSR inverted index produces byte-identical FASTA across 1, 4, and 8 threads."""
+    rng = np.random.default_rng(8211)
+    mut = lambda s: "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < 0.08 else c for c in s)
+    txs = ["".join(rng.choice(list("ACGT"), size=900)) for _ in range(12)]
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "lr.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for t in txs:
+                for _ in range(30):
+                    s = mut(t)
+                    f.write(f"@r{rid}\n{s}\n+\n{'I'*len(s)}\n"); rid += 1
+        outs = {}
+        for nt in (1, 4, 8):
+            fa = os.path.join(td, f"o_{nt}.fa")
+            r = assemble_denovo(fq, fa, threads=nt, stranded="unstranded")
+            assert r.k_used <= 13 and r.n_transcripts == 12
+            outs[nt] = open(fa, "rb").read()
+        assert outs[1] == outs[4] == outs[8], "Flat-CSR output differed across 1, 4, 8 threads!"
+
+
+def test_v082_4096x_dup_spiked_router_and_se_250bp_shotgun_guard():
+    """Exact-sequence seq_kmv_seen dedup prevents 4,096 copies of one read from flooding Pass-0 routing,
+    while single-end 250-bp shotgun reads at 3% and 5% error stay on the k-mer dBG engine."""
+    rng = np.random.default_rng(8212)
+    mut = lambda s, e: "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < e else c for c in s)
+    txs = ["".join(rng.choice(list("ACGT"), size=1000)) for _ in range(15)]
+    with tempfile.TemporaryDirectory() as td:
+        fq_dup = os.path.join(td, "lr_dup.fq")
+        with open(fq_dup, "w") as f:
+            for i in range(4096):
+                f.write(f"@d{i}\n{txs[0]}\n+\n{'I'*1000}\n")
+            rid = 0
+            for t in txs:
+                for _ in range(25):
+                    s = mut(t, 0.08)
+                    f.write(f"@r{rid}\n{s}\n+\n{'I'*1000}\n"); rid += 1
+        r_dup = assemble_denovo(fq_dup, os.path.join(td, "dup.fa"), threads=4, stranded="unstranded")
+        assert r_dup.k_used <= 13 and r_dup.n_transcripts == 15, f"4096x dup spike broke LR routing: {r_dup}"
+        for err in (0.03, 0.05):
+            fq_sg = os.path.join(td, f"sg250_{int(err*100)}.fq")
+            with open(fq_sg, "w") as f:
+                rid = 0
+                for t in txs:
+                    for _ in range(80):
+                        st = int(rng.integers(0, 751))
+                        s = mut(t[st:st+250], err)
+                        f.write(f"@s{rid}\n{s}\n+\n{'I'*250}\n"); rid += 1
+            r_sg = assemble_denovo(fq_sg, os.path.join(td, f"sg_{int(err*100)}.fa"), threads=4, stranded="unstranded")
+            assert r_sg.k_used > 13, f"250-bp SE shotgun ({err}) misrouted to LR: {r_sg}"
+
+
+def test_v082_shared_60bp_adapter_random_inserts_null():
+    """Structureless null: 5,000 random 1.2-kb inserts flanked by shared 60-bp adapters emit 0 false contigs."""
+    rng = np.random.default_rng(8213)
+    ad5 = "".join(rng.choice(list("ACGT"), size=60))
+    ad3 = "".join(rng.choice(list("ACGT"), size=60))
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "ad60.fq")
+        with open(fq, "w") as f:
+            for i in range(5000):
+                body = "".join(rng.choice(list("ACGT"), size=1200))
+                s = ad5 + body + ad3
+                f.write(f"@a{i}\n{s}\n+\n{'I'*len(s)}\n")
+        r = assemble_denovo(fq, os.path.join(td, "ad60.fa"), threads=4, stranded="unstranded")
+        assert r.n_transcripts == 0, f"Shared 60-bp adapter random-insert null emitted {r.n_transcripts} false contigs!"
+
+
+def test_v082_ref_sq_reversal_and_empty_decoy_invariance():
+    """Reference-guided assembly is invariant to reversing @SQ chromosome order and appending empty decoy @SQ contigs."""
+    import pysam
+    rng = np.random.default_rng(8214)
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        c1 = "".join(rng.choice(list("ACGT"), size=12000))
+        c2 = "".join(rng.choice(list("ACGT"), size=12000))
+        c1 = c1[:2200] + "GT" + c1[2202:3198] + "AG" + c1[3200:]
+        c2 = c2[:4200] + "GT" + c2[4202:5198] + "AG" + c2[5200:]
+        with open(fa, "w") as f:
+            f.write(f">chr1\n{c1}\n>chr2\n{c2}\n")
+        def write_bam(path, sq_order, extra_decoys=0):
+            sq = [{"SN": nm, "LN": 12000} for nm in sq_order]
+            for di in range(extra_decoys):
+                sq.append({"SN": f"decoy_{di}", "LN": 10000000})
+            rid_map = {nm: idx for idx, nm in enumerate(sq_order)}
+            recs = []
+            for nm, seq, iv_lo, iv_hi in [("chr1", c1, 2200, 3200), ("chr2", c2, 4200, 5200)]:
+                for k in range(20):
+                    st = iv_lo - 100 + (k % 20)
+                    e1 = iv_lo - st; e2 = 150 - e1
+                    q = seq[st:iv_lo] + seq[iv_hi:iv_hi+e2]
+                    recs.append((rid_map[nm], st, f"r_{nm}_{k}", [(0, e1), (3, iv_hi - iv_lo), (0, e2)], q))
+            recs.sort(key=lambda x: (x[0], x[1]))
+            with pysam.AlignmentFile(path, "wb", header={"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": sq}) as bo:
+                for rid, st, qn, cig, q in recs:
+                    a = pysam.AlignedSegment(bo.header)
+                    a.query_name = qn; a.flag = 0; a.reference_id = rid; a.reference_start = st
+                    a.mapping_quality = 60; a.cigar = cig; a.query_sequence = q
+                    a.query_qualities = pysam.qualitystring_to_array("I" * len(q))
+                    a.set_tag("XS", "+")
+                    bo.write(a)
+            pysam.index(path)
+        b_fwd = os.path.join(td, "fwd.bam")
+        b_rev = os.path.join(td, "rev.bam")
+        b_dec = os.path.join(td, "dec.bam")
+        write_bam(b_fwd, ["chr1", "chr2"], 0)
+        write_bam(b_rev, ["chr2", "chr1"], 0)
+        write_bam(b_dec, ["chr1", "chr2"], 50)
+        t_fwd = {(t.chrom, t.strand, tuple(t.exons)) for t in assemble_reference(b_fwd, os.path.join(td, "f.gtf"), ref_fasta=fa, threads=2)}
+        t_rev = {(t.chrom, t.strand, tuple(t.exons)) for t in assemble_reference(b_rev, os.path.join(td, "r.gtf"), ref_fasta=fa, threads=2)}
+        t_dec = {(t.chrom, t.strand, tuple(t.exons)) for t in assemble_reference(b_dec, os.path.join(td, "d.gtf"), ref_fasta=fa, threads=2)}
+        assert len(t_fwd) == 2 and t_fwd == t_rev == t_dec, f"SQ/decoy mismatch: {t_fwd} vs {t_rev} vs {t_dec}"

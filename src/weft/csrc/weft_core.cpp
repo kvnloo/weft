@@ -2471,6 +2471,8 @@ static DeNovoStats run_denovo_pipeline(
     uint64_t len_hist_tot = 0;
     // Order-invariant bottom-K sample used strictly for binary short-vs-noisy-LR routing (not LR k_m calibration)
     std::priority_queue<std::pair<uint64_t, std::string>> seq_kmv;
+    std::unordered_set<uint64_t> seq_kmv_seen;
+    seq_kmv_seen.reserve(8192);
     auto seq_content_hash = [](const std::string& s, bool canonical_rc) -> uint64_t {
         uint64_t hf = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
         for (char c : s) {
@@ -2506,13 +2508,14 @@ static DeNovoStats run_denovo_pipeline(
         if (!is_paired) {
             bool is_uns = (stranded_mode == 0 || stranded_mode == 3);
             uint64_t ch = seq_content_hash(r, is_uns);
-            if (seq_kmv.size() < 4096 || ch < seq_kmv.top().first) {
+            if ((seq_kmv.size() < 4096 || ch < seq_kmv.top().first) && seq_kmv_seen.find(ch) == seq_kmv_seen.end()) {
                 std::string rs = lr_norm_dna(r);
                 if (is_uns) {
                     std::string rc_s = revcomp_str(rs);
                     if (rc_s < rs) rs = std::move(rc_s);
                 }
-                if (seq_kmv.size() == 4096) seq_kmv.pop();
+                if (seq_kmv.size() == 4096) { seq_kmv_seen.erase(seq_kmv.top().first); seq_kmv.pop(); }
+                seq_kmv_seen.insert(ch);
                 seq_kmv.push({ch, std::move(rs)});
             }
         }

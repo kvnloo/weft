@@ -722,50 +722,152 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
         }
     }
 
-    // 2. Build hash-uniform inverted minimizer index (NO N/4 frequency cap -> single-gene & dominant-gene runs stay intact!)
-    //    Bounded posting list (<= 128 reads uniformly sampled across lengths) bounds lookup work to O(1) per minimizer.
-    std::unordered_map<uint64_t, uint32_t> df;
-    df.reserve(N * 16);
-    for (size_t i = 0; i < N; ++i) {
-        std::unordered_set<uint64_t> seen_r;
-        seen_r.reserve(mins[i].size());
-        for (const auto& mh : mins[i]) {
-            if (seen_r.insert(mh.h).second) ++df[mh.h];
-        }
-    }
+    // 2. Parallel 64-shard wave-compacted flat-CSR inverted minimizer index (bit-exact canonical parity with v1!):
+    //    - Sharded by splitmix64(h) >> 58 (uniform 1/64 load balance even on window-minimum hashes & k < 29).
+    //    - Per-read dedup sorts by (h, pos) and keeps the FIRST occurrence in scan order (exact match to seen_r).
+    //    - 8 waves x 8 shards with 16-byte packed RawPost keeps transient staging at ~1/8th of raw minimizers!
+    //    - 64-bit Bresenham stride over canonical `order` (<= 128 length quantiles), flat CSR + len==0 empty sentinel (h==0 safe!).
     std::vector<uint32_t> order(N);
     std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
         if (seqs[a].size() != seqs[b].size()) return seqs[a].size() > seqs[b].size();
         return a < b;
     });
-    // Canonical length-stratified Bresenham stride over `order` (zero hash-randomness, zero RNG!):
-    // Evenly represents all 128 length quantiles of reads sharing minimizer h.
+    std::vector<uint32_t> rank_of(N, 0);
+    for (uint32_t r = 0; r < N; ++r) rank_of[order[r]] = r;
+
+    auto lr_shard_mix = [](uint64_t x) -> uint64_t {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+
     struct InvEntry { uint32_t rid; uint32_t pos; uint8_t is_rc; };
-    std::unordered_map<uint64_t, std::vector<InvEntry>> inv;
-    std::unordered_map<uint64_t, uint32_t> seen_df;
-    inv.reserve(df.size() / 2);
-    seen_df.reserve(df.size() / 2);
-    for (uint32_t i : order) {
-        std::unordered_set<uint64_t> taken_r;
-        taken_r.reserve(mins[i].size());
-        for (const auto& mh : mins[i]) {
-            auto it = df.find(mh.h);
-            if (it != df.end() && it->second >= 2) {
-                if (!taken_r.insert(mh.h).second) continue;
-                uint32_t d = it->second;
-                uint32_t idx_s = seen_df[mh.h]++;
-                auto& vec = inv[mh.h];
-                if (d <= 128) {
-                    vec.push_back({i, mh.pos, mh.is_rc});
-                } else if (vec.size() < 128 &&
-                           static_cast<uint64_t>(idx_s) * 128ULL >= static_cast<uint64_t>(vec.size()) * static_cast<uint64_t>(d)) {
-                    vec.push_back({i, mh.pos, mh.is_rc});
+    struct RawPost { uint64_t h; uint32_t ord_rank; uint32_t pos_rc; }; // 16 bytes packed (pos << 1 | is_rc)
+    struct CsrSlot { uint64_t h; uint32_t off; uint32_t len; }; // len == 0 marks empty slot (h == 0 safe!)
+    struct InvShard {
+        std::vector<InvEntry> entries;
+        std::vector<CsrSlot> table;
+        size_t mask = 0;
+        inline std::pair<const InvEntry*, uint32_t> find(uint64_t key, uint64_t mixed) const {
+            if (table.empty()) return {nullptr, 0};
+            size_t idx = static_cast<size_t>(mixed) & mask;
+            while (true) {
+                const auto& sl = table[idx];
+                if (sl.len == 0) return {nullptr, 0};
+                if (sl.h == key) return {entries.data() + sl.off, sl.len};
+                idx = (idx + 1) & mask;
+            }
+        }
+    };
+
+    constexpr size_t N_SH = 64;
+    constexpr size_t W_SH = 8; // 8 waves of 8 shards -> peak transient staging <= 12.5% of total!
+    std::array<InvShard, N_SH> inv_shards;
+    int n_thr = 1;
+#ifdef _OPENMP
+    n_thr = std::max(1, omp_get_max_threads());
+#endif
+    // Note: keep original scan order of `mins[i]` intact for Step 3 chaining, dedup only into a wave-local tiny buffer!
+    for (size_t w0 = 0; w0 < N_SH; w0 += W_SH) {
+        std::vector<std::array<std::vector<RawPost>, W_SH>> tl_b(static_cast<size_t>(n_thr));
+        #pragma omp parallel
+        {
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            auto& my_b = tl_b[static_cast<size_t>(tid)];
+            std::vector<LRMinHit> tmp;
+            #pragma omp for schedule(dynamic, 128)
+            for (size_t i = 0; i < N; ++i) {
+                const auto& mv = mins[i];
+                if (mv.empty()) continue;
+                tmp.clear();
+                for (const auto& mh : mv) {
+                    size_t sh = static_cast<size_t>(lr_shard_mix(mh.h) >> 58) & (N_SH - 1);
+                    if (sh >= w0 && sh < w0 + W_SH) tmp.push_back(mh);
+                }
+                if (tmp.empty()) continue;
+                std::sort(tmp.begin(), tmp.end(), [](const LRMinHit& a, const LRMinHit& b) {
+                    if (a.h != b.h) return a.h < b.h;
+                    return a.pos < b.pos;
+                });
+                uint32_t rk = rank_of[i];
+                for (size_t k = 0; k < tmp.size(); ++k) {
+                    if (k > 0 && tmp[k].h == tmp[k - 1].h) continue; // first occurrence in scan order!
+                    size_t loc_s = (static_cast<size_t>(lr_shard_mix(tmp[k].h) >> 58) & (N_SH - 1)) - w0;
+                    uint32_t prc = (std::min<uint32_t>(tmp[k].pos, 0x7FFFFFFFU) << 1) | static_cast<uint32_t>(tmp[k].is_rc & 1U);
+                    my_b[loc_s].push_back({tmp[k].h, rk, prc});
                 }
             }
         }
+        std::array<std::vector<RawPost>, W_SH> wave_b;
+        for (size_t ls = 0; ls < W_SH; ++ls) {
+            size_t tot = 0;
+            for (int t = 0; t < n_thr; ++t) tot += tl_b[static_cast<size_t>(t)][ls].size();
+            wave_b[ls].reserve(tot);
+            for (int t = 0; t < n_thr; ++t) {
+                auto& v = tl_b[static_cast<size_t>(t)][ls];
+                wave_b[ls].insert(wave_b[ls].end(), v.begin(), v.end());
+                std::vector<RawPost>().swap(v);
+            }
+        }
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (size_t ls = 0; ls < W_SH; ++ls) {
+            auto& b = wave_b[ls];
+            if (b.empty()) continue;
+            std::sort(b.begin(), b.end(), [](const RawPost& a, const RawPost& c) {
+                if (a.h != c.h) return a.h < c.h;
+                return a.ord_rank < c.ord_rank;
+            });
+            size_t n_keys = 0, n_ent = 0;
+            for (size_t p = 0; p < b.size(); ) {
+                size_t q = p + 1;
+                while (q < b.size() && b[q].h == b[p].h) ++q;
+                uint32_t d = static_cast<uint32_t>(q - p);
+                if (d >= 2) { ++n_keys; n_ent += std::min<uint32_t>(d, 128U); }
+                p = q;
+            }
+            if (n_keys == 0) { std::vector<RawPost>().swap(b); continue; }
+            auto& sh = inv_shards[w0 + ls];
+            sh.entries.reserve(n_ent);
+            size_t tcap = 16;
+            while (tcap < n_keys * 2) tcap <<= 1;
+            sh.table.assign(tcap, {0ULL, 0U, 0U});
+            sh.mask = tcap - 1;
+            for (size_t p = 0; p < b.size(); ) {
+                size_t q = p + 1;
+                while (q < b.size() && b[q].h == b[p].h) ++q;
+                uint32_t d = static_cast<uint32_t>(q - p);
+                if (d >= 2) {
+                    uint64_t key = b[p].h;
+                    uint32_t off = static_cast<uint32_t>(sh.entries.size());
+                    uint32_t kept_c = 0;
+                    if (d <= 128U) {
+                        for (size_t k = p; k < q; ++k) {
+                            sh.entries.push_back({order[b[k].ord_rank], b[k].pos_rc >> 1, static_cast<uint8_t>(b[k].pos_rc & 1U)});
+                        }
+                        kept_c = d;
+                    } else {
+                        for (uint32_t idx_s = 0; idx_s < d && kept_c < 128U; ++idx_s) {
+                            if (static_cast<uint64_t>(idx_s) * 128ULL >= static_cast<uint64_t>(kept_c) * static_cast<uint64_t>(d)) {
+                                const auto& rp = b[p + idx_s];
+                                sh.entries.push_back({order[rp.ord_rank], rp.pos_rc >> 1, static_cast<uint8_t>(rp.pos_rc & 1U)});
+                                ++kept_c;
+                            }
+                        }
+                    }
+                    size_t slot = static_cast<size_t>(lr_shard_mix(key)) & sh.mask;
+                    while (sh.table[slot].len != 0) slot = (slot + 1) & sh.mask;
+                    sh.table[slot] = {key, off, kept_c};
+                }
+                p = q;
+            }
+            std::vector<RawPost>().swap(b);
+        }
     }
-    df.clear();
 
     // 3. Union-Find with strand parity for gene-locus clustering
     std::vector<uint32_t> uf_p(N), uf_sz(N, 1);
@@ -808,9 +910,12 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
             hit_cnt.clear();
             size_t step = std::max<size_t>(1, mins[i].size() / 80);
             for (size_t k_i = 0; k_i < mins[i].size(); k_i += step) {
-                auto it = inv.find(mins[i][k_i].h);
-                if (it == inv.end()) continue;
-                for (const auto& e : it->second) {
+                uint64_t mh_k = mins[i][k_i].h;
+                uint64_t mh_mix = lr_shard_mix(mh_k);
+                auto [e_ptr, e_len] = inv_shards[static_cast<size_t>(mh_mix >> 58) & (N_SH - 1)].find(mh_k, mh_mix);
+                if (e_len == 0) continue;
+                for (uint32_t ei = 0; ei < e_len; ++ei) {
+                    const auto& e = e_ptr[ei];
                     if (e.rid != i) ++hit_cnt[e.rid];
                 }
             }
@@ -853,7 +958,7 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
             }
         }
     }
-    inv.clear();
+    for (auto& sh : inv_shards) { sh.entries.clear(); sh.entries.shrink_to_fit(); sh.table.clear(); sh.table.shrink_to_fit(); }
 
     std::vector<EdgeRec> all_edges;
     for (const auto& te : thread_edges) all_edges.insert(all_edges.end(), te.begin(), te.end());
@@ -1204,7 +1309,7 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
             int64_t n_r = std::max<int64_t>(1, g.iso.n_reads);
             int64_t at = (g.iso.t_votes < 0) ? -g.iso.t_votes : g.iso.t_votes;
             int64_t ao = (g.iso.o_votes < 0) ? -g.iso.o_votes : g.iso.o_votes;
-            bool use_tails = (at > 0 && static_cast<__int128>(at) * n_r >= static_cast<__int128>(ao) * ao);
+            bool use_tails = (at > 0 && static_cast<double>(at) * static_cast<double>(n_r) >= static_cast<double>(ao) * static_cast<double>(ao));
             if (use_tails) {
                 if (g.iso.t_votes < 0) g.iso.seq = lr_revcomp(g.iso.seq);
             } else if (g.iso.o_votes < 0) {

@@ -1371,7 +1371,7 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
     dag.n_loci_genome = std::max(cal.n_loci_est, 1);
     dag.locus_len_bp = std::max(sum_len, 100.0);
 
-    // Strand-specific, spliced-exon-excluded Q25 local flanking background law (10 kb flanks)
+    // Strand-specific, spliced-exon-excluded Q25 local flanking background law (10 kb flanks; outward scan when fully spliced)
     {
         double bg_loc = cal.bg_density_per_bp;
         const std::unordered_map<std::string, std::vector<uint32_t>>* bmap = &cal.bins_by_chrom;
@@ -1385,23 +1385,31 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             int32_t ls = kept.front().first, le = kept.front().second;
             for (const auto& kk : kept) { ls = std::min(ls, kk.first); le = std::max(le, kk.second); }
             long b0 = ls / 1000, b1 = (std::max(le, ls + 1) - 1) / 1000, nbv = static_cast<long>(bv.size());
-            auto q25_of = [&](long lo, long hi) -> double {
-                std::vector<uint32_t> vu, va;
-                for (long b = std::max(0L, lo); b < std::min(nbv, hi); ++b) {
+            auto q25_of = [&](long start_b, long step) -> double {
+                std::vector<uint32_t> vu;
+                vu.reserve(10);
+                for (long k = 0; k < 10; ++k) {
+                    long b = start_b + k * step;
+                    if (b < 0 || b >= nbv) break;
                     size_t bi = static_cast<size_t>(b);
-                    uint32_t val = bv[bi];
-                    va.push_back(val);
                     if (!smask || (bi >> 3) >= smask->size() || (((*smask)[bi >> 3] >> (bi & 7)) & 1u) == 0u) {
-                        vu.push_back(val);
+                        vu.push_back(bv[bi]);
                     }
                 }
-                auto& v = vu.empty() ? va : vu;
-                if (v.empty()) return -1.0;
-                std::sort(v.begin(), v.end());
-                size_t idx = (v.size() >= 4) ? (v.size() / 4) : 0;
-                return static_cast<double>(v[idx]);
+                if (vu.empty()) {
+                    for (long b = start_b + 10 * step; b >= 0 && b < nbv && vu.size() < 10; b += step) {
+                        size_t bi = static_cast<size_t>(b);
+                        if (!smask || (bi >> 3) >= smask->size() || (((*smask)[bi >> 3] >> (bi & 7)) & 1u) == 0u) {
+                            vu.push_back(bv[bi]);
+                        }
+                    }
+                }
+                if (vu.empty()) return -1.0;
+                std::sort(vu.begin(), vu.end());
+                size_t idx = (vu.size() >= 4) ? (vu.size() / 4) : 0;
+                return static_cast<double>(vu[idx]);
             };
-            double ml = q25_of(b0 - 10, b0), mr = q25_of(b1 + 1, b1 + 11);
+            double ml = q25_of(b0 - 1, -1), mr = q25_of(b1 + 1, 1);
             if (ml >= 0.0 || mr >= 0.0) bg_loc = std::max(std::max(ml, mr), 0.0) / 1000.0 + 1e-9;
         }
         dag.bg_density_per_bp = bg_loc;
@@ -1943,14 +1951,34 @@ static int run_ref_bam_pipeline(
         std::map<std::pair<int32_t, int32_t>, int32_t> p1_iv_sp;
         std::vector<std::pair<int32_t, int32_t>> p1_ex_spans;
         auto flush_p1_pre = [&]() {
-            if (!p1_iv_sp.empty() && p1_iv_us.size() < 32768) {
+            if (!p1_iv_sp.empty()) {
                 std::sort(p1_ex_spans.begin(), p1_ex_spans.end());
                 std::vector<int32_t> pref_max_e(p1_ex_spans.size(), 0);
+                std::vector<std::pair<int32_t, int32_t>> merged_ex;
                 int32_t cur_me = -1;
                 for (size_t i = 0; i < p1_ex_spans.size(); ++i) {
                     cur_me = std::max(cur_me, p1_ex_spans[i].second);
                     pref_max_e[i] = cur_me;
+                    if (merged_ex.empty() || p1_ex_spans[i].first > merged_ex.back().second + 50) {
+                        merged_ex.push_back(p1_ex_spans[i]);
+                    } else {
+                        merged_ex.back().second = std::max(merged_ex.back().second, p1_ex_spans[i].second);
+                    }
                 }
+                auto mark_ex_at = [&](int32_t pos) {
+                    if (merged_ex.empty() || chrom_smask.empty() || active_bin_cid != prev_cid) return;
+                    auto it = std::upper_bound(merged_ex.begin(), merged_ex.end(), std::make_pair(pos, INT32_MAX));
+                    if (it != merged_ex.begin()) {
+                        --it;
+                        if (pos >= it->first - 1 && pos <= it->second + 1 && it->second > it->first) {
+                            size_t bs = static_cast<size_t>(std::max(0, it->first) / 1000);
+                            size_t be = static_cast<size_t>(std::max(0, it->second - 1) / 1000);
+                            for (size_t bidx = bs; bidx <= be && (bidx >> 3) < chrom_smask.size(); ++bidx) {
+                                chrom_smask[bidx >> 3] |= static_cast<uint8_t>(1u << (bidx & 7));
+                            }
+                        }
+                    }
+                };
                 for (const auto& kv : p1_iv_sp) {
                     if (kv.second < 2) continue;
                     int32_t is = kv.first.first, ie = kv.first.second;
@@ -1967,8 +1995,10 @@ static int run_ref_bam_pipeline(
                     double u_depth = ov_bp / static_cast<double>(ilen);
                     // Only genuine majority-spliced introns (excludes 2-read aligner deletions inside high-depth exons)
                     if (u_depth < static_cast<double>(kv.second)) {
+                        // Mask full contiguous flanking exons (not only junction-spanning overhangs) out of background
+                        mark_ex_at(is);
+                        mark_ex_at(ie);
                         p1_iv_us.push_back({u_depth, static_cast<double>(kv.second)});
-                        if (p1_iv_us.size() >= 32768) break;
                     }
                 }
             }
@@ -2123,9 +2153,26 @@ static int run_ref_bam_pipeline(
         }
     }
 
-    uint64_t total_g_bp = 1;
-    for (int32_t l : ref_lens) total_g_bp += static_cast<uint64_t>(std::max(l, 0));
-    cal.bg_density_per_bp = static_cast<double>(total_unspliced_p1) / static_cast<double>(total_g_bp);
+    uint64_t total_g_bp = 1, unmasked_unspl = 0, unmasked_bp = 0;
+    for (size_t ci = 0; ci < ref_names.size(); ++ci) {
+        int32_t clen = std::max(ref_lens[ci], 0);
+        total_g_bp += static_cast<uint64_t>(clen);
+        auto itb = cal.bins_by_chrom.find(ref_names[ci]);
+        if (itb == cal.bins_by_chrom.end()) continue;
+        const auto& bv = itb->second;
+        auto itm = cal.spliced_mask_by_chrom.find(ref_names[ci]);
+        const std::vector<uint8_t>* smask = (itm != cal.spliced_mask_by_chrom.end()) ? &itm->second : nullptr;
+        for (size_t bi = 0; bi < bv.size(); ++bi) {
+            if (!smask || (bi >> 3) >= smask->size() || (((*smask)[bi >> 3] >> (bi & 7)) & 1u) == 0u) {
+                unmasked_unspl += bv[bi];
+                int64_t rem = static_cast<int64_t>(clen) - static_cast<int64_t>(bi) * 1000;
+                if (rem > 0) unmasked_bp += static_cast<uint64_t>(std::min<int64_t>(1000, rem));
+            }
+        }
+    }
+    cal.bg_density_per_bp = (unmasked_bp > 0)
+        ? (static_cast<double>(unmasked_unspl) / static_cast<double>(unmasked_bp))
+        : (static_cast<double>(total_unspliced_p1) / static_cast<double>(total_g_bp));
     // Derived Beta-Binomial retained-intron null rate (zero count cutoff, zero picked quantile):
     // Symmetric Cauchy IRLS over length-invariant per-base intronic depth u_depth = ov_bp / ilen across all
     // Pass-1 majority-spliced introns (initialized at the s-weighted median so true RI/alt-exon outliers cannot trap it),
@@ -2138,6 +2185,7 @@ static int run_ref_bam_pipeline(
         double rho = 0.05;
         double phi_pre = 0.05;
         if (!p1_iv_us.empty()) {
+            std::sort(p1_iv_us.begin(), p1_iv_us.end());
             std::vector<std::pair<double, double>> rw;
             rw.reserve(p1_iv_us.size());
             double tot_sw = 0.0;
