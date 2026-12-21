@@ -3757,3 +3757,63 @@ def test_v090_deep_k3_recombination_null_and_is_end_parity():
     sol_k3_py = solve_locus_python(dag_k3, meus_k3)
     assert sol_k3.paths == sol_k3_py.paths, f"k3 C++/Py mismatch: {sol_k3.paths} != {sol_k3_py.paths}"
     assert len(sol_k3.paths) == 2, f"Deep k=3 recombination exploded to {len(sol_k3.paths)} paths: {sol_k3.paths}"
+
+
+def test_v091_ont_noisy_junction_null_and_clean_flank_separation():
+    """Dinucleotide-flank boundary-indel weighting (w=2, p=2):
+    (a) high-depth W=500 noisy ONT single-isoform null with random 2-read cryptic junctions emits exact 1 true isoform;
+    (b) clean-flanked 2.5% minor canonical isoform is rescued while indel-flanked shifted artifact at equal depth is rejected;
+    (c) CIGAR '=' / 'X' match ops match 'M' ops identically."""
+    import random, pysam
+    rng = random.Random(9102)
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        seq = list("".join(rng.choice("ACGT") for _ in range(6000)))
+        # Main intron (1000, 1500), clean minor intron (1000, 1700), indel-flanked shifted artifact (1000, 1620), cryptic 2-read (1000, 1400)
+        for s, e in [(1000, 1500), (1000, 1700), (1000, 1620), (1000, 1400)]:
+            seq[s:s+2] = list("GT"); seq[e-2:e] = list("AG")
+        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+
+        def mk_read(name, iv_e, with_adj_ind=False, use_eqx=False):
+            # Exon1 [600..1000], Intron [1000..iv_e], Exon2 [iv_e..2400], ~10% error rate via NM tag!
+            r = pysam.AlignedSegment()
+            r.query_name = name; r.flag = 0; r.reference_id = 0; r.reference_start = 600
+            r.mapping_quality = 60
+            m_op = 7 if use_eqx else 0
+            if with_adj_ind:
+                # 1-bp deletion right at acceptor (+1 bp inside exon 2, within 2-bp dinucleotide flank!)
+                q = "".join(seq[600:1000]) + seq[iv_e] + "".join(seq[iv_e+2:2400])
+                cig = [(m_op, 400), (3, iv_e - 1000), (m_op, 1), (2, 1), (m_op, 2400 - iv_e - 2)]
+            else:
+                q = "".join(seq[600:1000]) + "".join(seq[iv_e:2400])
+                cig = [(m_op, 400), (3, iv_e - 1000), (m_op, 2400 - iv_e)]
+            r.query_sequence = q; r.cigar = cig
+            r.query_qualities = pysam.qualitystring_to_array("I" * len(q))
+            r.set_tag("XS", "+"); r.set_tag("NM", int(0.10 * len(q)))
+            return r
+
+        # (a) High-depth W=500 noisy ONT null + 2 clean-flanked & 2 indel-flanked cryptic 2-read errors -> exact 1 true isoform!
+        ub_n, sb_n = os.path.join(td, "null.u.bam"), os.path.join(td, "null.bam")
+        with pysam.AlignmentFile(ub_n, "wb", header=hdr) as out:
+            for i in range(500): out.write(mk_read(f"m{i}", 1500, with_adj_ind=(i % 3 == 0)))
+            for i in range(2): out.write(mk_read(f"cc{i}", 1400, with_adj_ind=False))
+            for i in range(2): out.write(mk_read(f"ci{i}", 1620, with_adj_ind=True))
+        pysam.sort("-o", sb_n, ub_n)
+        tx_n = weft.assemble_reference(sb_n, os.path.join(td, "null.gtf"), ref_fasta=fa, threads=2)
+        ch_n = {tuple((tx.exons[i][1], tx.exons[i+1][0] - 1) for i in range(len(tx.exons)-1)) for tx in tx_n if len(tx.exons) >= 2}
+        assert ch_n == {((1000, 1500),)}, f"High-depth ONT noisy-junction null leaked false isoform: {ch_n}"
+
+        # (b) & (c) Clean minor isoform (12 reads, 0% adj_ind) rescued while equal-depth indel-flanked artifact (12 reads, 100% adj_ind) rejected,
+        # identically for CIGAR M vs =/X!
+        for use_eqx in (False, True):
+            ub_s, sb_s = os.path.join(td, f"sep_{use_eqx}.u.bam"), os.path.join(td, f"sep_{use_eqx}.bam")
+            with pysam.AlignmentFile(ub_s, "wb", header=hdr) as out:
+                for i in range(500): out.write(mk_read(f"m{i}", 1500, with_adj_ind=(i % 3 == 0), use_eqx=use_eqx))
+                for i in range(12): out.write(mk_read(f"cl{i}", 1700, with_adj_ind=False, use_eqx=use_eqx))
+                for i in range(12): out.write(mk_read(f"in{i}", 1620, with_adj_ind=True, use_eqx=use_eqx))
+            pysam.sort("-o", sb_s, ub_s)
+            tx_s = weft.assemble_reference(sb_s, os.path.join(td, f"sep_{use_eqx}.gtf"), ref_fasta=fa, threads=2)
+            ch_s = {tuple((tx.exons[i][1], tx.exons[i+1][0] - 1) for i in range(len(tx.exons)-1)) for tx in tx_s if len(tx.exons) >= 2}
+            assert ((1000, 1500),) in ch_s and ((1000, 1700),) in ch_s, f"Missing clean minor isoform (eqx={use_eqx}): {ch_s}"
+            assert ((1000, 1620),) not in ch_s, f"Indel-flanked shifted artifact leaked (eqx={use_eqx}): {ch_s}"

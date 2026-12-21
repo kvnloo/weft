@@ -34,6 +34,13 @@
 
 namespace weft {
 
+struct BamIntron {
+    int32_t first = 0;
+    int32_t second = 0;
+    uint8_t adj_ind = 0;
+    std::pair<int32_t, int32_t> coords() const { return {first, second}; }
+};
+
 struct BamReadRec {
     int32_t ref_id = -1;
     int32_t start = 0;
@@ -52,7 +59,7 @@ struct BamReadRec {
     uint8_t bam_idx = 0;      // input BAM index (multi-channel hybrid separation)
     int32_t tlen = 0;         // BAM observed template length (for PE insert-size calibration)
     std::vector<std::pair<int32_t, int32_t>> exons;
-    std::vector<std::pair<int32_t, int32_t>> introns;
+    std::vector<BamIntron> introns;
 };
 
 struct RefAssembledTx {
@@ -642,12 +649,33 @@ public:
                     aln_bp += len;
                 } else if (op == 3) {
                     if (len >= 20) {
+                        auto check_adj_ind = [&]() -> uint8_t {
+                            bool has_adj = false;
+                            int32_t ls = 0;
+                            for (int32_t j = static_cast<int32_t>(ci) - 1; j >= 0 && ls <= 2; --j) {
+                                uint32_t jc = 0; std::memcpy(&jc, use_cig_ptr + static_cast<size_t>(j) * 4, 4);
+                                uint32_t jop = jc & 0xFu; int32_t jln = static_cast<int32_t>(jc >> 4);
+                                if (jop == 3 || jop == 4 || jop == 5) break;
+                                if (jop == 1 || jop == 2) { has_adj = true; break; }
+                                if (jop == 0 || jop == 7 || jop == 8) ls += jln;
+                            }
+                            int32_t rs = 0;
+                            for (uint32_t j = ci + 1; j < use_cig_n && !has_adj && rs <= 2; ++j) {
+                                uint32_t jc = 0; std::memcpy(&jc, use_cig_ptr + static_cast<size_t>(j) * 4, 4);
+                                uint32_t jop = jc & 0xFu; int32_t jln = static_cast<int32_t>(jc >> 4);
+                                if (jop == 3 || jop == 4 || jop == 5) break;
+                                if (jop == 1 || jop == 2) { has_adj = true; break; }
+                                if (jop == 0 || jop == 7 || jop == 8) rs += jln;
+                            }
+                            return has_adj ? 1u : 0u;
+                        };
                         if (in_blk && cur > blk_s) {
                             rec.exons.push_back({blk_s, cur});
-                            rec.introns.push_back({cur, cur + len});
+                            rec.introns.push_back({cur, cur + len, check_adj_ind()});
                         } else if (!rec.introns.empty() && rec.introns.back().second == cur) {
                             // Coalesce adjacent N operations cleanly so exons.size() == introns.size() + 1
                             rec.introns.back().second = cur + len;
+                            rec.introns.back().adj_ind |= check_adj_ind();
                         }
                         cur += len; in_blk = false;
                     } else {
@@ -816,8 +844,9 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         std::vector<std::pair<int32_t, int32_t>> cb, civ;
         cb.push_back(r->exons[0]);
         for (size_t i = 0; i < r->introns.size() && i + 1 < r->exons.size(); ++i) {
-            auto it_s = raw_to_snapped.find(r->introns[i]);
-            auto sn = (it_s != raw_to_snapped.end()) ? it_s->second : r->introns[i];
+            auto iv_c = r->introns[i].coords();
+            auto it_s = raw_to_snapped.find(iv_c);
+            auto sn = (it_s != raw_to_snapped.end()) ? it_s->second : iv_c;
             if (valid_introns.count(sn)) {
                 cb.back().second = sn.first;
                 auto nxt = r->exons[i + 1];
@@ -1702,7 +1731,7 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
     if (reads.size() < 2) return {};
     double phi_disp = use_umi ? 0.0 : cal.phi_lib;
 
-    std::map<std::pair<int32_t, int32_t>, double> raw_cnt;
+    std::map<std::pair<int32_t, int32_t>, double> raw_cnt, raw_adj_ind;
     std::map<std::pair<int32_t, int32_t>, double> raw_err, raw_log_err;
     std::map<std::pair<int32_t, int32_t>, int32_t> raw_max_ovh;
     for (const auto* r : reads) {
@@ -1712,10 +1741,12 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
         double er = std::max<double>(r->err_rate, 0.002);
         double ler = std::log(er);
         for (size_t i = 0; i < r->introns.size(); ++i) {
-            const auto& iv = r->introns[i];
+            auto iv = r->introns[i].coords();
+            uint8_t iv_adj = r->introns[i].adj_ind;
             raw_cnt[iv] += rw;
             raw_err[iv] += rw * er;
             raw_log_err[iv] += rw * ler;
+            if (iv_adj) raw_adj_ind[iv] += rw;
             if (i + 1 < r->exons.size()) {
                 int32_t ovh = std::min(r->exons[i].second - r->exons[i].first,
                                        r->exons[i + 1].second - r->exons[i + 1].first);
@@ -1805,13 +1836,13 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
     }
 
     std::map<std::pair<int32_t, int32_t>, std::pair<int32_t, int32_t>> raw_to_snapped;
-    std::map<std::pair<int32_t, int32_t>, double> intron_cnts, intron_meps;
+    std::map<std::pair<int32_t, int32_t>, double> intron_cnts, intron_meps, intron_adj_cnts;
     std::map<std::pair<int32_t, int32_t>, int32_t> intron_max_ovh;
     for (const auto& cl : clusters) {
-        double tot_c = 0.0, err_s = 0.0;
+        double tot_c = 0.0, err_s = 0.0, adj_s = 0.0;
         int32_t max_ovh = 0;
         for (const auto& m : cl.members) {
-            tot_c += raw_cnt[m]; err_s += raw_err[m];
+            tot_c += raw_cnt[m]; err_s += raw_err[m]; adj_s += raw_adj_ind[m];
             if (raw_max_ovh[m] > max_ovh) max_ovh = raw_max_ovh[m];
         }
         double meps = err_s / std::max(tot_c, 1e-9);
@@ -1841,6 +1872,7 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
         }
         for (const auto& iv_m : cl.members) raw_to_snapped[iv_m] = best_c;
         intron_cnts[best_c] += tot_c;
+        intron_adj_cnts[best_c] += adj_s;
         intron_meps[best_c] = meps;
         if (max_ovh > intron_max_ovh[best_c]) intron_max_ovh[best_c] = max_ovh;
     }
@@ -1887,7 +1919,9 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
             double pd = std::max({donor_d[s], acc_d[e], cnt});
             double meps = intron_meps[kv.first];
             bool ic = (chrom_seq && !canon_motifs.empty()) ? is_canon(s, e) : true;
-            double eps_j = std::max(0.001, meps * meps) * (ic ? 1.0 : 5.0);
+            double f_ind = (cnt > 0.0) ? std::min(1.0, intron_adj_cnts[kv.first] / cnt) : 1.0;
+            double f_ind2 = f_ind * f_ind;
+            double eps_j = std::max(0.001, (1.0 - f_ind2) * (meps * meps * meps) + f_ind2 * (meps * meps)) * (ic ? 1.0 : 5.0);
             double eff_p = ic ? pd : std::max(pd, 0.25 * max_iv_cnt);
             if (local_channel_mdl_branch_test(cnt, eff_p, std::min(0.25, eps_j),
                                               std::max(phi_disp, 0.05), ic ? 3 : 16, n_iv_tests)) {
@@ -1921,8 +1955,9 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
         if (r->introns.empty()) { fspans.push_back({r->start, r->end, r}); continue; }
         int32_t cur_s = r->exons[0].first, cur_e = r->exons[0].second;
         for (size_t i = 0; i < r->introns.size() && i + 1 < r->exons.size(); ++i) {
-            auto it_s = raw_to_snapped.find(r->introns[i]);
-            auto sn = (it_s != raw_to_snapped.end()) ? it_s->second : r->introns[i];
+            auto iv_c = r->introns[i].coords();
+            auto it_s = raw_to_snapped.find(iv_c);
+            auto sn = (it_s != raw_to_snapped.end()) ? it_s->second : iv_c;
             if (valid_introns.count(sn)) {
                 cur_e = std::max(cur_e, r->exons[i + 1].second);
             } else {
@@ -2223,7 +2258,7 @@ static int run_ref_bam_pipeline(
             }
             if (abp > 0) { p1_err_num += static_cast<double>(rec.err_rate) * static_cast<double>(abp); p1_err_den += static_cast<double>(abp); }
             for (const auto& iv : rec.introns)
-                if (iv.second - iv.first >= 20) ++p1_iv_sp[iv];
+                if (iv.second - iv.first >= 20) ++p1_iv_sp[iv.coords()];
             len_hist.add(abp);
             if (bi < n_bams_cap) {
                 se_len_hist[bi].add(abp);
@@ -2259,7 +2294,7 @@ static int run_ref_bam_pipeline(
                 {
                     auto& jm = sampled_juncs[rec.ref_id];
                     for (const auto& iv : rec.introns) {
-                        if (jm.size() < 50000) { jm[iv] += 1;  }
+                        if (jm.size() < 50000) { jm[iv.coords()] += 1;  }
                     }
                 }
                 char st = rec.strand;
