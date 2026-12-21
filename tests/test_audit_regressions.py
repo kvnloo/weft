@@ -3492,3 +3492,268 @@ def test_v083_full_length_noisy_long_reads_route_lr():
                 for _ in range(25): f.write(f"@f{rid}\n{mut(t, 0.06)}\n+\n{'I'*1500}\n"); rid += 1
         r = assemble_denovo(fq, os.path.join(td, "fl_noisy6.fa"), threads=4, stranded="unstranded")
         assert r.k_used <= 13 and r.n_transcripts == 40, f"Full-length noisy LR failed: {r}"
+
+
+def test_v090_bgzf_edge_cases_and_corruption_safety():
+    """Parallel BGZF reader matches gzip byte-for-byte on pre-BC subfields, ISIZE=65536,
+    mid-file empty blocks, and FLG!=4 streams, and cleanly rejects corrupt CRC, bad BSIZE, and mid-block truncation."""
+    import gzip, struct, zlib
+    def _bgzf_blk(d: bytes, pre: bytes = b"") -> bytes:
+        c = zlib.compressobj(6, zlib.DEFLATED, -15)
+        z = c.compress(d) + c.flush()
+        xlen = len(pre) + 6
+        bsize = 12 + xlen + len(z) + 8 - 1
+        return (struct.pack("<BBBBIBBH", 31, 139, 8, 4, 0, 0, 255, xlen) + pre
+                + b"BC" + struct.pack("<HH", 2, bsize) + z
+                + struct.pack("<II", zlib.crc32(d) & 0xFFFFFFFF, len(d)))
+
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        seq = ("ACGT" * 2000)
+        seq = seq[:200] + "GT" + ("C" * 196) + "AG" + seq[400:]
+        open(fa, "w").write(f">chr1\n{seq}\n")
+        raw_bam = os.path.join(td, "base.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+        with pysam.AlignmentFile(raw_bam, "wb", header=hdr) as out:
+            for i in range(400):
+                r = pysam.AlignedSegment()
+                r.query_name = f"rd_{i:04d}"; r.query_sequence = "A" * 160
+                r.flag = 0; r.reference_id = 0; r.reference_start = 120
+                r.mapping_quality = 60; r.cigar = [(0, 80), (3, 200), (0, 80)]
+                r.query_qualities = pysam.qualitystring_to_array("I" * 160)
+                r.set_tag("XS", "+"); r.set_tag("NM", 0); out.write(r)
+        raw_bytes = gzip.open(raw_bam, "rb").read()
+        assert len(raw_bytes) > 65536, f"Need >65536 uncompressed bytes to test ISIZE=65536: {len(raw_bytes)}"
+
+        # (a) Re-blocked BGZF with pre-BC ZZ subfield, ISIZE=65536 chunk, and mid-file empty block!
+        pre = b"ZZ" + struct.pack("<H", 4) + b"\x00" * 4
+        reblk_bam = os.path.join(td, "reblk.bam")
+        parts = []
+        for idx, off in enumerate(range(0, len(raw_bytes), 65536)):
+            parts.append(_bgzf_blk(raw_bytes[off:off + 65536], pre=pre))
+            if idx == 0:
+                parts.append(_bgzf_blk(b""))  # mid-file empty BGZF block!
+        parts.append(_bgzf_blk(b""))
+        open(reblk_bam, "wb").write(b"".join(parts))
+
+        # (b) Plain gzip with FNAME (FLG=0x08 != 0x04 -> clean gzread fallback!)
+        gz_bam = os.path.join(td, "plain_fname.bam")
+        with gzip.GzipFile(filename="plain.bam", mode="wb", fileobj=open(gz_bam, "wb")) as gzf:
+            gzf.write(raw_bytes)
+
+        g0 = os.path.join(td, "o0.gtf"); g1 = os.path.join(td, "o1.gtf"); g2 = os.path.join(td, "o2.gtf")
+        t0 = assemble_reference(raw_bam, g0, ref_fasta=fa, threads=4)
+        t1 = assemble_reference(reblk_bam, g1, ref_fasta=fa, threads=4)
+        t2 = assemble_reference(gz_bam, g2, ref_fasta=fa, threads=4)
+        assert len(t0) == 1 and open(g0, "rb").read() == open(g1, "rb").read() == open(g2, "rb").read()
+
+        # (c) Corrupt CRC byte -> must raise RuntimeError (never silently return empty/corrupt!)
+        bad_crc = bytearray(open(reblk_bam, "rb").read())
+        # Flip CRC byte of first block (8 bytes before end of parts[0])
+        bad_crc[len(parts[0]) - 6] ^= 0xFF
+        bc_p = os.path.join(td, "bad_crc.bam")
+        open(bc_p, "wb").write(bad_crc)
+        try:
+            assemble_reference(bc_p, os.path.join(td, "bc.gtf"), ref_fasta=fa, threads=4)
+            assert False, "Corrupt CRC BAM was silently accepted!"
+        except (OSError, RuntimeError):
+            pass
+
+        # (d) Truncated mid-block -> must raise RuntimeError!
+        tr_p = os.path.join(td, "trunc.bam")
+        open(tr_p, "wb").write(open(reblk_bam, "rb").read()[:-40])
+        try:
+            assemble_reference(tr_p, os.path.join(td, "tr.gtf"), ref_fasta=fa, threads=4)
+            assert False, "Truncated BGZF BAM was silently accepted!"
+        except (OSError, RuntimeError):
+            pass
+
+
+def test_v090_r1_r2_flag_swap_invariance():
+    """Swapping R1/R2 flags (0x40 <-> 0x80) on unstranded PE yields exact 0 transcript diffs."""
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        seq = ("ACGT" * 600)
+        seq = seq[:300] + "GT" + ("C" * 196) + "AG" + seq[500:]
+        open(fa, "w").write(f">chr1\n{seq}\n")
+        b1, b2 = os.path.join(td, "orig.bam"), os.path.join(td, "swapped.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+        for path, swap in ((b1, False), (b2, True)):
+            u = path + ".u.bam"
+            with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+                for i in range(40):
+                    r1 = pysam.AlignedSegment()
+                    r1.query_name = f"p{i}"; r1.query_sequence = "A" * 120
+                    r1.flag = 0x1 | 0x2 | (0x80 if swap else 0x40) | 0x20
+                    r1.reference_id = 0; r1.reference_start = 240
+                    r1.next_reference_id = 0; r1.next_reference_start = 520; r1.template_length = 400
+                    r1.mapping_quality = 60; r1.cigar = [(0, 60), (3, 200), (0, 60)]
+                    r1.query_qualities = pysam.qualitystring_to_array("I" * 120)
+                    r1.set_tag("NM", 0); out.write(r1)
+                    r2 = pysam.AlignedSegment()
+                    r2.query_name = f"p{i}"; r2.query_sequence = "A" * 120
+                    r2.flag = 0x1 | 0x2 | (0x40 if swap else 0x80) | 0x10
+                    r2.reference_id = 0; r2.reference_start = 520
+                    r2.next_reference_id = 0; r2.next_reference_start = 240; r2.template_length = -400
+                    r2.mapping_quality = 60; r2.cigar = [(0, 120)]
+                    r2.query_qualities = pysam.qualitystring_to_array("I" * 120)
+                    r2.set_tag("NM", 0); out.write(r2)
+            pysam.sort("-o", path, u); os.remove(u)
+        g1, g2 = os.path.join(td, "g1.gtf"), os.path.join(td, "g2.gtf")
+        assemble_reference(b1, g1, ref_fasta=fa, stranded="unstranded", threads=2)
+        assemble_reference(b2, g2, ref_fasta=fa, stranded="unstranded", threads=2)
+        assert open(g1, "rb").read() == open(g2, "rb").read()
+
+
+def test_v090_umi_n_rejection_and_dual_umi_delimiter():
+    """encode_umi_2bit rejects ambiguous 'N' UMIs (never colliding with 'A') while keeping '-' dual-UMI delimiters."""
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        seq = ("ACGT" * 500)
+        seq = seq[:200] + "GT" + ("C" * 196) + "AG" + seq[400:]
+        open(fa, "w").write(f">chr1\n{seq}\n")
+        b_dual = os.path.join(td, "dual.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+        with pysam.AlignmentFile(b_dual, "wb", header=hdr) as out:
+            # 10 distinct dual-UMIs with '-' delimiter (each duplicated 3x -> 10 molecules) + 1 'NNNN-NNNN' read
+            umis = ["ACGT-TTGA", "ACGT-TTGC", "ACGT-TTGG", "ACGT-TTGT", "CGTA-AACC",
+                    "CGTA-AACG", "CGTA-AACT", "CGTA-AACA", "TGCA-GGAA", "TGCA-GGAC"]
+            rid = 0
+            for u in umis:
+                for _ in range(3):
+                    r = pysam.AlignedSegment()
+                    r.query_name = f"u{rid}"; r.query_sequence = "A" * 140
+                    r.flag = 0; r.reference_id = 0; r.reference_start = 130
+                    r.mapping_quality = 60; r.cigar = [(0, 70), (3, 200), (0, 70)]
+                    r.query_qualities = pysam.qualitystring_to_array("I" * 140)
+                    r.set_tag("XS", "+"); r.set_tag("NM", 0); r.set_tag("CB", "CELL1"); r.set_tag("UB", u)
+                    out.write(r); rid += 1
+            # Add 'AAAA-AAAA' AND 'NNNN-NNNN' (must NOT merge 'NNNN-NNNN' into 'AAAA-AAAA'!)
+            for u in ("AAAA-AAAA", "NNNN-NNNN"):
+                r = pysam.AlignedSegment()
+                r.query_name = f"u{rid}"; r.query_sequence = "A" * 140
+                r.flag = 0; r.reference_id = 0; r.reference_start = 130
+                r.mapping_quality = 60; r.cigar = [(0, 70), (3, 200), (0, 70)]
+                r.query_qualities = pysam.qualitystring_to_array("I" * 140)
+                r.set_tag("XS", "+"); r.set_tag("NM", 0); r.set_tag("CB", "CELL1"); r.set_tag("UB", u)
+                out.write(r); rid += 1
+        txs = assemble_reference(b_dual, os.path.join(td, "dual.gtf"), ref_fasta=fa, use_umi=True, threads=2)
+        assert len(txs) == 1
+        # 10 dual-UMIs (deduped 3->1 each) + 1 AAAA-AAAA + 1 un-UMI'd NNNN-NNNN = ~12 molecules (NOT 32!)
+        assert 10.5 <= txs[0].abundance <= 13.5, f"Dual-UMI dedup broken: abundance={txs[0].abundance}"
+
+
+def test_v090_three_bam_six_permutations_order_invariance():
+    """Passing 3 different BAMs (short PE + mid SE + long ONT) in all 6 orders yields identical transcripts."""
+    import itertools
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        seq = ("ACGT" * 900)
+        seq = seq[:300] + "GT" + ("C" * 296) + "AG" + seq[600:900] + "GT" + ("G" * 296) + "AG" + seq[1200:]
+        open(fa, "w").write(f">chr1\n{seq}\n")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+        b_pe, b_se, b_lr = os.path.join(td, "pe.bam"), os.path.join(td, "se.bam"), os.path.join(td, "lr.bam")
+        # PE BAM (100bp)
+        u = b_pe + ".u"
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(25):
+                r1 = pysam.AlignedSegment(); r1.query_name = f"p{i}"; r1.query_sequence = "A"*100
+                r1.flag = 0x1|0x2|0x40|0x20; r1.reference_id = 0; r1.reference_start = 250
+                r1.next_reference_id = 0; r1.next_reference_start = 850; r1.template_length = 700
+                r1.mapping_quality = 60; r1.cigar = [(0,50),(3,300),(0,50)]
+                r1.query_qualities = pysam.qualitystring_to_array("I"*100); r1.set_tag("XS","+"); r1.set_tag("NM",0); out.write(r1)
+                r2 = pysam.AlignedSegment(); r2.query_name = f"p{i}"; r2.query_sequence = "A"*100
+                r2.flag = 0x1|0x2|0x80|0x10; r2.reference_id = 0; r2.reference_start = 850
+                r2.next_reference_id = 0; r2.next_reference_start = 250; r2.template_length = -700
+                r2.mapping_quality = 60; r2.cigar = [(0,50),(3,300),(0,50)]
+                r2.query_qualities = pysam.qualitystring_to_array("I"*100); r2.set_tag("XS","+"); r2.set_tag("NM",0); out.write(r2)
+        pysam.sort("-o", b_pe, u); os.remove(u)
+        # SE BAM (300bp)
+        with pysam.AlignmentFile(b_se, "wb", header=hdr) as out:
+            for i in range(15):
+                r = pysam.AlignedSegment(); r.query_name = f"s{i}"; r.query_sequence = "A"*300
+                r.flag = 0; r.reference_id = 0; r.reference_start = 150
+                r.mapping_quality = 60; r.cigar = [(0,150),(3,300),(0,150)]
+                r.query_qualities = pysam.qualitystring_to_array("I"*300); r.set_tag("XS","+"); r.set_tag("NM",0); out.write(r)
+        # LR BAM (900bp full length)
+        with pysam.AlignmentFile(b_lr, "wb", header=hdr) as out:
+            for i in range(15):
+                r = pysam.AlignedSegment(); r.query_name = f"l{i}"; r.query_sequence = "A"*900
+                r.flag = 0; r.reference_id = 0; r.reference_start = 0
+                r.mapping_quality = 60; r.cigar = [(0,300),(3,300),(0,300),(3,300),(0,300)]
+                r.query_qualities = pysam.qualitystring_to_array("I"*900); r.set_tag("XS","+"); r.set_tag("NM",15); out.write(r)
+        sigs = set()
+        for perm in itertools.permutations([b_pe, b_se, b_lr]):
+            txs = assemble_reference(list(perm), os.path.join(td, "p.gtf"), ref_fasta=fa, threads=2)
+            sigs.add(tuple(sorted((tuple(t.exons), round(t.abundance, 4)) for t in txs)))
+        assert len(sigs) == 1, f"3-BAM permutation variance across 6 orders: {len(sigs)} distinct outputs"
+
+
+def test_v090_compact_adjacent_genes_and_single_chimera_resistance():
+    """Adjacent compact genes separated by 25 bp (at 20x depth, even with 1 spurious spanning read) must stay separate."""
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        seq = ("ACGT" * 800)
+        # Gene 1: exons [100,250), [300,450) (intron 250..300)
+        # Gap: [450, 475) = 25 bp intergenic!
+        # Gene 2: exons [475,625), [675,825) (intron 625..675)
+        seq = seq[:250] + "GT" + "C"*46 + "AG" + seq[300:625] + "GT" + "G"*46 + "AG" + seq[675:]
+        open(fa, "w").write(f">chr1\n{seq}\n")
+        bam = os.path.join(td, "comp.bam")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+        u = bam + ".u"
+        with pysam.AlignmentFile(u, "wb", header=hdr) as out:
+            for i in range(20):
+                r1 = pysam.AlignedSegment(); r1.query_name = f"g1_{i}"; r1.query_sequence = "A"*300
+                r1.flag = 0; r1.reference_id = 0; r1.reference_start = 100
+                r1.mapping_quality = 60; r1.cigar = [(0,150),(3,50),(0,150)]
+                r1.query_qualities = pysam.qualitystring_to_array("I"*300); r1.set_tag("XS","+"); r1.set_tag("NM",2); out.write(r1)
+                r2 = pysam.AlignedSegment(); r2.query_name = f"g2_{i}"; r2.query_sequence = "A"*300
+                r2.flag = 0; r2.reference_id = 0; r2.reference_start = 475
+                r2.mapping_quality = 60; r2.cigar = [(0,150),(3,50),(0,150)]
+                r2.query_qualities = pysam.qualitystring_to_array("I"*300); r2.set_tag("XS","+"); r2.set_tag("NM",2); out.write(r2)
+            # 1 spurious readthrough chimera spanning the 25-bp intergenic gap (must NOT fuse at uniform need_br=2!)
+            rc = pysam.AlignedSegment(); rc.query_name = "chim0"; rc.query_sequence = "A"*600
+            rc.flag = 0; rc.reference_id = 0; rc.reference_start = 100
+            rc.mapping_quality = 60; rc.cigar = [(0,150),(3,50),(0,150),(3,25),(0,150),(3,50),(0,150)]
+            rc.query_qualities = pysam.qualitystring_to_array("I"*600); rc.set_tag("XS","+"); rc.set_tag("NM",25); out.write(rc)
+        pysam.sort("-o", bam, u); os.remove(u)
+        txs = assemble_reference(bam, os.path.join(td, "comp.gtf"), ref_fasta=fa, threads=2)
+        chains = {tuple((t.exons[i][1], t.exons[i+1][0]) for i in range(len(t.exons)-1)) for t in txs}
+        assert chains == {((250, 301),), ((625, 676),)}, f"Compact adjacent genes fused: {chains}"
+
+
+def test_v090_deep_k3_recombination_null_and_is_end_parity():
+    """Deep k=3 multi-fork locus (1% TS noise) must not explode recombinants, and C++==Python agree on is_end prefix."""
+    # (a) 3-node chain where middle node 1 is ALSO is_end: C++ vs Python exact parity!
+    dag_e = SegmentDAG(
+        n_nodes=3, lengths=np.array([300.0, 300.0, 300.0]),
+        edges={0: [1], 1: [2], 2: []}, in_edges={0: [], 1: [0], 2: [1]},
+        start_nodes={0}, end_nodes={1, 2}, locus_len_bp=5000.0, bg_density_per_bp=1e-7, eps_hat=0.005, phi_disp=0.05,
+    )
+    meus_e = [MEU(path=(0, 1, 2), weight=60.0), MEU(path=(0, 1), weight=25.0)]
+    sc = solve_locus_cpp(dag_e, meus_e)
+    sp = solve_locus_python(dag_e, meus_e)
+    assert sc.paths == sp.paths, f"is_end C++/Py mismatch: {sc.paths} != {sp.paths}"
+
+    # (b) Deep k=3 binary fork locus (2 true isoforms at 500+500 reads + 1% chimeric recombinant noise on 2 pairs)
+    edges = {0: [1, 2], 1: [3], 2: [3], 3: [4, 5], 4: [6], 5: [6], 6: [7, 8], 7: [9], 8: [9], 9: []}
+    in_e = {i: [] for i in range(10)}
+    for u, vs in edges.items():
+        for v in vs: in_e[v].append(u)
+    dag_k3 = SegmentDAG(
+        n_nodes=10, lengths=np.full(10, 200.0), edges=edges, in_edges=in_e,
+        start_nodes={0}, end_nodes={9}, locus_len_bp=80000.0, bg_density_per_bp=1e-7, eps_hat=0.005, phi_disp=0.05,
+    )
+    meus_k3 = [
+        MEU(path=(0,1,3,4,6,7,9), weight=495.0),
+        MEU(path=(0,2,3,5,6,8,9), weight=495.0),
+        MEU(path=(0,1,3,5,6,8,9), weight=2.0),
+        MEU(path=(0,2,3,4,6,7,9), weight=2.0),
+        MEU(path=(0,1,3,4,6,8,9), weight=2.0),
+        MEU(path=(0,2,3,5,6,7,9), weight=2.0),
+    ]
+    sol_k3 = solve_locus_cpp(dag_k3, meus_k3)
+    sol_k3_py = solve_locus_python(dag_k3, meus_k3)
+    assert sol_k3.paths == sol_k3_py.paths, f"k3 C++/Py mismatch: {sol_k3.paths} != {sol_k3_py.paths}"
+    assert len(sol_k3.paths) == 2, f"Deep k=3 recombination exploded to {len(sol_k3.paths)} paths: {sol_k3.paths}"

@@ -97,15 +97,18 @@ static inline uint64_t hash_str64(const char* s, size_t n) {
 
 static inline bool encode_umi_2bit(const char* s, size_t len, uint64_t& bits, uint8_t& out_len) {
     if (len == 0) { bits = 0; out_len = 0; return false; }
-    size_t use_len = std::min<size_t>(len, 32);
     uint64_t b = 0;
-    for (size_t i = 0; i < use_len; ++i) {
+    uint8_t n_bases = 0;
+    for (size_t i = 0; i < len && n_bases < 32; ++i) {
+        if (s[i] == '-' || s[i] == '_' || s[i] == '+') continue;
         int v = base_to_2bit(s[i]);
-        if (v < 0) v = 0;
+        if (v < 0) { bits = 0; out_len = 0; return false; }
         b = (b << 2) | static_cast<uint64_t>(v);
+        ++n_bases;
     }
+    if (n_bases == 0) { bits = 0; out_len = 0; return false; }
     bits = b;
-    out_len = static_cast<uint8_t>(use_len);
+    out_len = n_bases;
     return true;
 }
 
@@ -230,17 +233,150 @@ static inline bool gz_read_exact(gzFile fp, void* dst, size_t n) {
 class StreamingBamReader {
 public:
     gzFile fp = nullptr;
+    FILE* raw_fp = nullptr;
+    bool use_mt_bgzf = false;
+    bool raw_eof = false;
+    std::vector<std::vector<uint8_t>> blk_data;
+    size_t blk_idx = 0, blk_pos = 0;
+
     std::vector<std::string> ref_names;
     std::vector<int32_t> ref_lens;
     std::vector<uint8_t> rec_buf;
     bool eof_reached = false;
     int err_code = 0;
 
+    bool refill_bgzf_batch() {
+        blk_data.clear();
+        blk_idx = 0; blk_pos = 0;
+        if (!raw_fp || raw_eof) return false;
+        constexpr size_t kBatchBlocks = 64;
+        struct RawBlk { std::vector<uint8_t> comp; uint32_t isize; uint32_t crc; size_t pay_len; };
+        std::vector<RawBlk> batch;
+        batch.reserve(kBatchBlocks);
+        while (batch.size() < kBatchBlocks) {
+            uint8_t hdr[12];
+            size_t nr = std::fread(hdr, 1, 12, raw_fp);
+            if (nr == 0) { raw_eof = true; break; }
+            // Strict BGZF header check: ID1=31, ID2=139, CM=8, FLG==0x04 (FEXTRA only)
+            if (nr != 12 || hdr[0] != 0x1fu || hdr[1] != 0x8bu || hdr[2] != 8 || hdr[3] != 0x04u) {
+                err_code = -6; raw_eof = true; return false;
+            }
+            uint16_t xlen = static_cast<uint16_t>(hdr[10]) | (static_cast<uint16_t>(hdr[11]) << 8);
+            std::vector<uint8_t> extra(xlen);
+            if (xlen > 0 && std::fread(extra.data(), 1, xlen, raw_fp) != xlen) {
+                err_code = -6; raw_eof = true; return false;
+            }
+            int32_t bsize = -1;
+            for (size_t k = 0; k + 4 <= xlen; ) {
+                uint16_t slen = static_cast<uint16_t>(extra[k + 2]) | (static_cast<uint16_t>(extra[k + 3]) << 8);
+                if (extra[k] == 66 && extra[k + 1] == 67 && slen == 2 && k + 6 <= xlen) {
+                    bsize = static_cast<int32_t>(static_cast<uint16_t>(extra[k + 4]) | (static_cast<uint16_t>(extra[k + 5]) << 8));
+                    break;
+                }
+                if (k + 4 + static_cast<size_t>(slen) > xlen) { err_code = -6; raw_eof = true; return false; }
+                k += 4 + static_cast<size_t>(slen);
+            }
+            if (bsize < 0) { err_code = -6; raw_eof = true; return false; }
+            size_t total_blk = static_cast<size_t>(bsize) + 1u;
+            size_t header_sz = 12u + static_cast<size_t>(xlen);
+            // Unsigned-underflow guard: require total_blk >= header_sz + 8 (at least CRC32 + ISIZE) and >= 26
+            if (total_blk < header_sz + 8u || total_blk < 26u) { err_code = -6; raw_eof = true; return false; }
+            size_t rem_sz = total_blk - header_sz;
+            RawBlk rb;
+            rb.comp.resize(rem_sz);
+            if (std::fread(rb.comp.data(), 1, rem_sz, raw_fp) != rem_sz) {
+                err_code = -6; raw_eof = true; return false;
+            }
+            rb.pay_len = rem_sz - 8u;
+            std::memcpy(&rb.crc, rb.comp.data() + rb.pay_len, 4);
+            std::memcpy(&rb.isize, rb.comp.data() + rb.pay_len + 4, 4);
+            if (rb.isize > 65536u) { err_code = -6; raw_eof = true; return false; }
+            if (rb.isize == 0) {
+                // Validate empty BGZF block CRC (0) and continue scanning for trailing/concatenated blocks
+                if (rb.crc != 0u) { err_code = -6; raw_eof = true; return false; }
+                continue;
+            }
+            batch.push_back(std::move(rb));
+        }
+        if (batch.empty()) return false;
+        size_t nb = batch.size();
+        blk_data.resize(nb);
+        int any_err = 0;
+#pragma omp parallel for schedule(static) if(nb >= 4)
+        for (size_t i = 0; i < nb; ++i) {
+            const auto& rb = batch[i];
+            std::vector<uint8_t> out(rb.isize);
+            z_stream zs;
+            std::memset(&zs, 0, sizeof(zs));
+            zs.next_in = const_cast<Bytef*>(rb.comp.data());
+            zs.avail_in = static_cast<uInt>(rb.pay_len);
+            zs.next_out = out.data();
+            zs.avail_out = static_cast<uInt>(rb.isize);
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+#pragma omp atomic write
+                any_err = 1;
+                continue;
+            }
+            int zrc = inflate(&zs, Z_FINISH);
+            uLong got_out = zs.total_out;
+            uInt rem_in = zs.avail_in;
+            inflateEnd(&zs);
+            if (zrc != Z_STREAM_END || rem_in != 0 || got_out != rb.isize) {
+#pragma omp atomic write
+                any_err = 1;
+                continue;
+            }
+            uLong crc = crc32(0L, out.data(), static_cast<uInt>(got_out));
+            if (static_cast<uint32_t>(crc) != rb.crc) {
+#pragma omp atomic write
+                any_err = 1;
+                continue;
+            }
+            blk_data[i] = std::move(out);
+        }
+        if (any_err) { err_code = -6; blk_data.clear(); return false; }
+        return true;
+    }
+
+    size_t read_bytes(void* dst, size_t n) {
+        if (!use_mt_bgzf) {
+            uint8_t* p = static_cast<uint8_t*>(dst);
+            size_t got = 0;
+            while (got < n) {
+                unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(n - got, 1u << 28));
+                int r = gzread(fp, p + got, chunk);
+                if (r <= 0) break;
+                got += static_cast<size_t>(r);
+            }
+            return got;
+        }
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            if (blk_idx >= blk_data.size()) {
+                if (!refill_bgzf_batch()) break;
+            }
+            const auto& b = blk_data[blk_idx];
+            size_t avail = b.size() - blk_pos;
+            if (avail == 0) { ++blk_idx; blk_pos = 0; continue; }
+            size_t take = std::min(n - got, avail);
+            std::memcpy(p + got, b.data() + blk_pos, take);
+            got += take;
+            blk_pos += take;
+            if (blk_pos == b.size()) { ++blk_idx; blk_pos = 0; }
+        }
+        return got;
+    }
+
+    bool read_exact(void* dst, size_t n) { return read_bytes(dst, n) == n; }
+
     bool open(const std::string& path, int& out_rc) {
         close();
         out_rc = 0;
         err_code = 0;
         eof_reached = false;
+        raw_eof = false;
+        use_mt_bgzf = false;
         {
             std::ifstream raw_f(path, std::ios::binary | std::ios::ate);
             if (!raw_f) { out_rc = -2; return false; }
@@ -251,29 +387,48 @@ public:
             raw_f.read(reinterpret_cast<char*>(hdr2), 2);
             if (hdr2[0] != 0x1fu || hdr2[1] != 0x8bu) { out_rc = -4; return false; }
             if (fsz >= 16) {
-                uint8_t bgzf_hdr[16] = {0};
+                uint8_t bgzf_hdr[12] = {0};
                 raw_f.seekg(0);
-                raw_f.read(reinterpret_cast<char*>(bgzf_hdr), 16);
-                bool is_bgzf = ((bgzf_hdr[3] & 0x04u) != 0 && bgzf_hdr[12] == 66 && bgzf_hdr[13] == 67);
-                if (is_bgzf) {
-                    static const uint8_t kBgzfEof[28] = {
-                        0x1f,0x8b,0x08,0x04,0x00,0x00,0x00,0x00,0x00,0xff,0x06,0x00,0x42,0x43,
-                        0x02,0x00,0x1b,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
-                    };
-                    if (fsz < 28) { out_rc = -6; return false; }
-                    uint8_t tail28[28] = {0};
-                    raw_f.seekg(fsz - 28);
-                    raw_f.read(reinterpret_cast<char*>(tail28), 28);
-                    if (std::memcmp(tail28, kBgzfEof, 28) != 0) { out_rc = -6; return false; }
+                raw_f.read(reinterpret_cast<char*>(bgzf_hdr), 12);
+                if (bgzf_hdr[2] == 8 && bgzf_hdr[3] == 0x04u) {
+                    uint16_t xlen = static_cast<uint16_t>(bgzf_hdr[10]) | (static_cast<uint16_t>(bgzf_hdr[11]) << 8);
+                    bool has_bc = false;
+                    if (fsz >= static_cast<std::streamoff>(12 + xlen)) {
+                        std::vector<uint8_t> ex(xlen);
+                        raw_f.read(reinterpret_cast<char*>(ex.data()), xlen);
+                        for (size_t k = 0; k + 4 <= xlen; ) {
+                            uint16_t slen = static_cast<uint16_t>(ex[k + 2]) | (static_cast<uint16_t>(ex[k + 3]) << 8);
+                            if (ex[k] == 66 && ex[k + 1] == 67 && slen == 2 && k + 6 <= xlen) { has_bc = true; break; }
+                            if (k + 4 + static_cast<size_t>(slen) > xlen) break;
+                            k += 4 + static_cast<size_t>(slen);
+                        }
+                    }
+                    if (has_bc) {
+                        static const uint8_t kBgzfEof[28] = {
+                            0x1f,0x8b,0x08,0x04,0x00,0x00,0x00,0x00,0x00,0xff,0x06,0x00,0x42,0x43,
+                            0x02,0x00,0x1b,0x00,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+                        };
+                        if (fsz < 28) { out_rc = -6; return false; }
+                        uint8_t tail28[28] = {0};
+                        raw_f.seekg(fsz - 28);
+                        raw_f.read(reinterpret_cast<char*>(tail28), 28);
+                        if (std::memcmp(tail28, kBgzfEof, 28) != 0) { out_rc = -6; return false; }
+                        use_mt_bgzf = true;
+                    }
                 }
             }
         }
-        fp = gzopen(path.c_str(), "rb");
-        if (!fp) { out_rc = -2; return false; }
-        gzbuffer(fp, 1 << 20);
+        if (use_mt_bgzf) {
+            raw_fp = std::fopen(path.c_str(), "rb");
+            if (!raw_fp) { out_rc = -2; return false; }
+        } else {
+            fp = gzopen(path.c_str(), "rb");
+            if (!fp) { out_rc = -2; return false; }
+            gzbuffer(fp, 1 << 20);
+        }
 
         char magic[4];
-        if (!gz_read_exact(fp, magic, 4) || std::memcmp(magic, "BAM\1", 4) != 0) {
+        if (!read_exact(magic, 4) || std::memcmp(magic, "BAM\1", 4) != 0) {
             close(); out_rc = -4; return false;
         }
         constexpr uint32_t kMaxText = 512u << 20;
@@ -281,28 +436,28 @@ public:
         constexpr uint32_t kMaxName = 4096u;
 
         uint32_t l_text = 0;
-        if (!gz_read_exact(fp, &l_text, 4) || l_text > kMaxText) { close(); out_rc = -6; return false; }
+        if (!read_exact(&l_text, 4) || l_text > kMaxText) { close(); out_rc = -6; return false; }
         if (l_text > 0) {
             std::vector<char> skip(std::min<size_t>(l_text, 1u << 20));
             size_t rem = l_text;
             while (rem > 0) {
                 size_t ch = std::min(rem, skip.size());
-                if (!gz_read_exact(fp, skip.data(), ch)) { close(); out_rc = -6; return false; }
+                if (!read_exact(skip.data(), ch)) { close(); out_rc = -6; return false; }
                 rem -= ch;
             }
         }
         int32_t n_ref = 0;
-        if (!gz_read_exact(fp, &n_ref, 4) || n_ref < 0 || n_ref > kMaxRefs) { close(); out_rc = -6; return false; }
+        if (!read_exact(&n_ref, 4) || n_ref < 0 || n_ref > kMaxRefs) { close(); out_rc = -6; return false; }
         ref_names.resize(static_cast<size_t>(n_ref));
         ref_lens.resize(static_cast<size_t>(n_ref));
         for (int32_t i = 0; i < n_ref; ++i) {
             uint32_t l_name = 0;
-            if (!gz_read_exact(fp, &l_name, 4) || l_name == 0 || l_name > kMaxName) { close(); out_rc = -6; return false; }
+            if (!read_exact(&l_name, 4) || l_name == 0 || l_name > kMaxName) { close(); out_rc = -6; return false; }
             std::string rname(static_cast<size_t>(l_name), '\0');
-            if (!gz_read_exact(fp, rname.data(), l_name)) { close(); out_rc = -6; return false; }
+            if (!read_exact(rname.data(), l_name)) { close(); out_rc = -6; return false; }
             while (!rname.empty() && rname.back() == '\0') rname.pop_back();
             int32_t l_ref = 0;
-            if (!gz_read_exact(fp, &l_ref, 4)) { close(); out_rc = -4; return false; }
+            if (!read_exact(&l_ref, 4)) { close(); out_rc = -4; return false; }
             ref_names[i] = std::move(rname);
             ref_lens[i] = l_ref;
         }
@@ -310,7 +465,11 @@ public:
         return true;
     }
 
-    void close() { if (fp) { gzclose(fp); fp = nullptr; } }
+    void close() {
+        if (fp) { gzclose(fp); fp = nullptr; }
+        if (raw_fp) { std::fclose(raw_fp); raw_fp = nullptr; }
+        blk_data.clear(); blk_idx = 0; blk_pos = 0;
+    }
     ~StreamingBamReader() { close(); }
 
     bool next_read(
@@ -322,15 +481,15 @@ public:
         std::vector<std::string>* cb_names
     ) {
         constexpr uint32_t kMaxBlock = 64u << 20;
-        while (!eof_reached && fp) {
+        while (!eof_reached && (fp || raw_fp)) {
             uint32_t block_size = 0;
-            int nb = gzread(fp, &block_size, 4);
+            size_t nb = read_bytes(&block_size, 4);
             if (nb == 0) { eof_reached = true; return false; }
             if (nb != 4) { err_code = -6; eof_reached = true; return false; }
             if (block_size < 32 || block_size > kMaxBlock) { err_code = -6; eof_reached = true; return false; }
             size_t need = static_cast<size_t>(block_size) + 4096u;
             if (need > rec_buf.size()) rec_buf.resize(need);
-            if (!gz_read_exact(fp, rec_buf.data(), static_cast<size_t>(block_size))) {
+            if (!read_exact(rec_buf.data(), static_cast<size_t>(block_size))) {
                 err_code = -6; eof_reached = true; return false;
             }
             const uint8_t* p = rec_buf.data();
@@ -737,11 +896,15 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
 
     if (islands.size() >= 2) {
         std::unordered_map<uint64_t, std::vector<std::pair<int32_t, int32_t>>> q_spans;
+        std::vector<std::pair<int32_t, int32_t>> bridges;
         for (const auto& cf : clean_reads) {
             if (((cf.r->flag & 0x1u) != 0) && !(cf.r->flag & 0x8u) && cf.r->qname_hash != 0)
                 q_spans[cf.r->qname_hash].push_back({cf.blocks.front().first, cf.blocks.back().second});
+            for (size_t bi = 0; bi + 1 < cf.blocks.size(); ++bi) {
+                int32_t g0 = cf.blocks[bi].second, g1 = cf.blocks[bi + 1].first;
+                if (g1 - g0 >= 10 && g1 - g0 <= 350) bridges.push_back({g0, g1});
+            }
         }
-        std::vector<std::pair<int32_t, int32_t>> bridges;
         for (auto& kv : q_spans) {
             auto& sp = kv.second;
             if (sp.size() >= 2) {
@@ -758,7 +921,27 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             auto sc_it = std::lower_bound(splice_cuts.begin(), splice_cuts.end(), prev_e - 10);
             bool iv_in_gap = (sc_it != splice_cuts.end() && *sc_it <= cur_a + 10);
             if (!iv_in_gap && (gap <= 50 || (gap <= 350 && !bridges.empty()))) {
-                bool bridged = (gap <= 50);
+                bool bridged = false;
+                if (gap <= 50) {
+                    // Monotonic Poisson zero-touch test under continuous-exon null (alpha = 0.01):
+                    // Under uniform flanking depth d_min and block length r_flank, expected reads touching
+                    // a gap-bp hole is lam_touch = d_min * (1 + gap / r_flank); merge iff P(0) >= 0.01.
+                    double d_l = 0.0, d_r = 0.0, span_sum = 0.0, span_w = 0.0;
+                    for (const auto& cf : clean_reads) {
+                        for (const auto& bk : cf.blocks) {
+                            if (bk.first < prev_e && bk.second >= prev_e - 10 && bk.second <= prev_e + 2) {
+                                d_l += cf.r_weight; span_sum += cf.r_weight * static_cast<double>(bk.second - bk.first); span_w += cf.r_weight;
+                            }
+                            if (bk.first >= cur_a - 2 && bk.first <= cur_a + 10 && bk.second > cur_a) {
+                                d_r += cf.r_weight; span_sum += cf.r_weight * static_cast<double>(bk.second - bk.first); span_w += cf.r_weight;
+                            }
+                        }
+                    }
+                    double d_min = std::min(d_l, d_r);
+                    double r_flank = (span_w > 0.0) ? (span_sum / span_w) : std::max(cal.med_read_len_bp, 100.0);
+                    double lam_touch = d_min * (1.0 + static_cast<double>(gap) / std::max(r_flank, 1.0));
+                    if (std::exp(-lam_touch) >= 0.01) bridged = true;
+                }
                 if (!bridged) {
                     int n_br = 0;
                     auto bit = std::lower_bound(bridges.begin(), bridges.end(), std::make_pair(prev_e - 350, int32_t(-1)));
@@ -916,15 +1099,17 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
     };
 
     using PeFrag = std::tuple<std::vector<int>, const BamReadRec*, double>;
-    std::unordered_map<uint64_t, std::vector<PeFrag>> pe_groups;
+    struct PeItem { uint64_t qh; PeFrag f; };
+    std::vector<PeItem> pe_flat;
     std::vector<RawMeuRec> raw_meus;
-    raw_meus.reserve(clean_reads.size());
+    raw_meus.reserve(clean_reads.size() / 2 + 16);
+    pe_flat.reserve(clean_reads.size());
     for (const auto& cf : clean_reads) {
         auto p = map_blocks(cf.blocks);
         if (p.empty()) continue;
         bool is_paired = ((cf.r->flag & 0x1u) != 0) && ((cf.r->flag & 0x8u) == 0);
         if (is_paired && cf.r->qname_hash != 0) {
-            pe_groups[cf.r->qname_hash].push_back({std::move(p), cf.r, cf.r_weight});
+            pe_flat.push_back({cf.r->qname_hash, {std::move(p), cf.r, cf.r_weight}});
         } else {
             int32_t aln_bp = 0;
             for (const auto& bk : cf.blocks) aln_bp += (bk.second - bk.first);
@@ -933,21 +1118,29 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                                 cf.r->cell_id, cf.r->umi_bits, cf.r->umi_len, sml, static_cast<uint8_t>(std::min<int>(254, 2 * cf.r->bam_idx))});
         }
     }
+    double clean_sum_e = 0.0;
+    size_t n_clean_reads = clean_reads.size();
+    for (const auto& cf : clean_reads) clean_sum_e += static_cast<double>(cf.r->err_rate);
+    std::vector<CleanFrag>().swap(clean_reads);
+    std::stable_sort(pe_flat.begin(), pe_flat.end(), [](const PeItem& a, const PeItem& b) { return a.qh < b.qh; });
     auto emit_unpaired = [&](const PeFrag& f) {
         const auto* r0 = std::get<1>(f);
         raw_meus.push_back({std::get<0>(f), {}, std::get<2>(f), r0->start, r0->end,
                             r0->err_rate, r0->cell_id, r0->umi_bits, r0->umi_len, false,
                             static_cast<uint8_t>(std::min<int>(254, 2 * r0->bam_idx))});
     };
-    for (auto& kv : pe_groups) {
-        auto& ml = kv.second;
-        if (ml.size() == 1) {
-            emit_unpaired(ml[0]);
+    for (size_t gi0 = 0; gi0 < pe_flat.size(); ) {
+        size_t gi1 = gi0 + 1;
+        while (gi1 < pe_flat.size() && pe_flat[gi1].qh == pe_flat[gi0].qh) ++gi1;
+        if (gi1 - gi0 == 1) {
+            emit_unpaired(pe_flat[gi0].f);
+            gi0 = gi1;
             continue;
         }
         std::vector<const BamReadRec*> rec_ptrs;
         std::vector<std::vector<PeFrag>> by_rec;
-        for (auto& item : ml) {
+        for (size_t gix = gi0; gix < gi1; ++gix) {
+            auto& item = pe_flat[gix].f;
             const BamReadRec* rp = std::get<1>(item);
             size_t ridx = rec_ptrs.size();
             for (size_t k = 0; k < rec_ptrs.size(); ++k) {
@@ -967,6 +1160,7 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             for (const auto& grp : by_rec) {
                 for (const auto& item : grp) emit_unpaired(item);
             }
+            gi0 = gi1;
             continue;
         }
         size_t best_k[2] = {0, 0};
@@ -1036,7 +1230,10 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                 if (k != best_k[g]) emit_unpaired(by_rec[g][k]);
             }
         }
+        gi0 = gi1;
     }
+    std::vector<PeItem>().swap(pe_flat);
+
     if (raw_meus.empty()) return {};
 
     std::vector<RawMeuRec> dedup_meus;
@@ -1364,9 +1561,7 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         }
     }
 
-    double sum_e = 0.0;
-    for (const auto& cf : clean_reads) sum_e += static_cast<double>(cf.r->err_rate);
-    double mean_e = clean_reads.empty() ? 0.005 : (sum_e / static_cast<double>(clean_reads.size()));
+    double mean_e = (n_clean_reads == 0) ? 0.005 : (clean_sum_e / static_cast<double>(n_clean_reads));
     dag.node_counts = node_w;
     dag.n_loci_genome = std::max(cal.n_loci_est, 1);
     dag.locus_len_bp = std::max(sum_len, 100.0);
@@ -1889,7 +2084,6 @@ static int run_ref_bam_pipeline(
     bool any_bam_unsorted = false;
 
     std::unordered_map<int32_t, std::map<std::pair<int32_t, int32_t>, int>> sampled_juncs;
-    size_t total_sampled_juncs = 0;
 
     std::vector<std::pair<double, double>> p1_iv_us;  // (u_base_depth, s_spliced)
     double p1_err_num = 0.0, p1_err_den = 0.0;
@@ -2062,10 +2256,10 @@ static int run_ref_bam_pipeline(
                         chrom_smask[bidx >> 3] |= static_cast<uint8_t>(1u << (bidx & 7));
                     }
                 }
-                if (total_sampled_juncs < 200000) {
+                {
                     auto& jm = sampled_juncs[rec.ref_id];
                     for (const auto& iv : rec.introns) {
-                        if (jm.size() < 50000) { jm[iv] += 1; ++total_sampled_juncs; }
+                        if (jm.size() < 50000) { jm[iv] += 1;  }
                     }
                 }
                 char st = rec.strand;
@@ -2325,18 +2519,31 @@ static int run_ref_bam_pipeline(
 
         auto cluster_frags = [&](const std::vector<const BamReadRec*>& src, char st_c) {
             if (src.empty()) return;
-            std::unordered_map<uint64_t, std::vector<const BamReadRec*>> by_q;
+            std::vector<std::pair<uint64_t, const BamReadRec*>> by_q;
+            by_q.reserve(src.size());
             std::vector<std::tuple<int32_t, int32_t, std::vector<const BamReadRec*>>> frags;
             for (const auto* r : src) {
-                if (((r->flag & 0x1u) != 0) && !(r->flag & 0x8u) && r->qname_hash != 0) by_q[r->qname_hash].push_back(r);
+                if (((r->flag & 0x1u) != 0) && !(r->flag & 0x8u) && r->qname_hash != 0) by_q.push_back({r->qname_hash, r});
                 else frags.push_back({r->start, r->end, {r}});
             }
-            for (auto& kv : by_q) {
-                auto& ql = kv.second;
-                int32_t smin = ql[0]->start, emax = ql[0]->end;
-                for (const auto* x : ql) { smin = std::min(smin, x->start); emax = std::max(emax, x->end); }
-                if (ql.size() > 1 && emax - smin <= 25000) frags.push_back({smin, emax, std::move(ql)});
-                else for (const auto* x : ql) frags.push_back({x->start, x->end, {x}});
+            std::stable_sort(by_q.begin(), by_q.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t qi0 = 0; qi0 < by_q.size(); ) {
+                size_t qi1 = qi0 + 1;
+                while (qi1 < by_q.size() && by_q[qi1].first == by_q[qi0].first) ++qi1;
+                int32_t smin = by_q[qi0].second->start, emax = by_q[qi0].second->end;
+                for (size_t k = qi0; k < qi1; ++k) {
+                    smin = std::min(smin, by_q[k].second->start);
+                    emax = std::max(emax, by_q[k].second->end);
+                }
+                if (qi1 - qi0 > 1 && emax - smin <= 25000) {
+                    std::vector<const BamReadRec*> ql;
+                    ql.reserve(qi1 - qi0);
+                    for (size_t k = qi0; k < qi1; ++k) ql.push_back(by_q[k].second);
+                    frags.push_back({smin, emax, std::move(ql)});
+                } else {
+                    for (size_t k = qi0; k < qi1; ++k) frags.push_back({by_q[k].second->start, by_q[k].second->end, {by_q[k].second}});
+                }
+                qi0 = qi1;
             }
             std::sort(frags.begin(), frags.end(), [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
             std::vector<const BamReadRec*> cur = std::move(std::get<2>(frags[0]));
@@ -2412,14 +2619,22 @@ static int run_ref_bam_pipeline(
         locus_ctr_ref += static_cast<int>(n_j);
         std::vector<std::vector<RefAssembledTx>> per_job(n_j);
 
-#pragma omp parallel for schedule(dynamic, 4)
-        for (size_t i = 0; i < n_j; ++i) {
+        std::vector<size_t> order(n_j);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            if (cloci[a].rs.size() != cloci[b].rs.size()) return cloci[a].rs.size() > cloci[b].rs.size();
+            return a < b;
+        });
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t oi = 0; oi < n_j; ++oi) {
+            size_t i = order[oi];
             per_job[i] = process_raw_bundle_cpp(
                 cname, cloci[i].strand, base_idx + static_cast<int>(i) + 1,
                 cloci[i].rs, fa_ptr, cal, guide, use_umi != 0);
         }
         for (auto& v : per_job) for (auto& tx : v) all_txs.push_back(std::move(tx));
         batch_reads.clear();
+        if (batch_reads.capacity() > 1048576u) std::vector<BamReadRec>().swap(batch_reads);
     };
 
     auto next_pe_bound = [](const BamReadRec& r) -> int32_t {

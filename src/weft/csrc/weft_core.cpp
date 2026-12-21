@@ -708,7 +708,7 @@ struct SubpathAutomaton {
     void build(
         const SegmentDAG& dag,
         const std::vector<MEU>& classes,
-        double ref_span_bp
+        const std::map<uint8_t, ChannelModel>& eff_ch_models
     ) {
         n_nodes = dag.n_nodes;
         root_state.assign(n_nodes, -1);
@@ -740,9 +740,11 @@ struct SubpathAutomaton {
         std::vector<std::pair<std::vector<int>, std::pair<int, double>>> obs_subpaths;
         for (size_t idx = 0; idx < classes.size(); ++idx) {
             const auto& m = classes[idx];
+            auto ch_it = eff_ch_models.find(m.channel_id);
+            double ch_span_bp = (ch_it != eff_ch_models.end()) ? ch_it->second.read_bp : 150.0;
             double sl = (m.path.size() == 1)
                 ? dag.lengths[m.path[0]]
-                : std::min(ref_span_bp, dag.lengths[m.path.front()] + dag.lengths[m.path.back()]);
+                : std::min(ch_span_bp, dag.lengths[m.path.front()] + dag.lengths[m.path.back()]);
             double bw = m.weight * sl;
             if (!m.mate_path.empty()) {
                 paired_list.push_back({m.path, m.mate_path, bw, static_cast<int>(idx)});
@@ -1219,9 +1221,6 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         }
     }
 
-    double ref_span_bp = 150.0;
-    if (!eff_ch_models.empty()) ref_span_bp = eff_ch_models.begin()->second.read_bp;
-
     std::vector<double> lam0(M, 0.0);
     std::map<uint8_t, double> ch_lam0_sum;
     for (size_t i = 0; i < M; ++i) {
@@ -1276,7 +1275,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
 
     // Build flat integer-array Subpath Automaton ONCE for this locus (zero heap allocations during CG!)
     SubpathAutomaton aut;
-    aut.build(dag, classes, ref_span_bp);
+    aut.build(dag, classes, eff_ch_models);
 
     // Forward Dinkelbach Column Generation (self-stopping when no candidate improves MDL)
     int max_cg_steps = (dag.k_overlap > 0) ? 256 : std::max(256, 4 * dag.n_nodes);
@@ -1316,78 +1315,69 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         }
         if (!best_fl.empty() && best_fl != p_dp) proposals.push_back(best_fl);
 
-        // Residual-Flow Conservation Candidate (`p_flow`):
-        // Eliminates Dinkelbach's 1/Z(p) bias toward short/skipped paths on multi-isoform short-read genes!
-        // Finds the highest-residual uncovered edge (u*, v*) and extends backward to start_nodes and forward
-        // to end_nodes maximizing residual edge-flow conservation + compatible paired-end mate support,
-        // then evaluates strictly via exact full-space MDL alongside p_dp and best_fl.
-        {
-            std::map<std::pair<int, int>, double> res_ew;
-            for (size_t ci = 0; ci < M; ++ci) {
-                double resid = std::max(0.0, y[ci] - lam_vec[ci]);
-                if (resid <= 1e-6) continue;
-                const auto& mp = classes[ci].path;
-                for (size_t k = 0; k + 1 < mp.size(); ++k) res_ew[{mp[k], mp[k + 1]}] += resid;
-                const auto& mm = classes[ci].mate_path;
-                for (size_t k = 0; k + 1 < mm.size(); ++k) res_ew[{mm[k], mm[k + 1]}] += resid;
+        // Residual-Flow Conservation Candidate (`p_flow`): O(V+E) precomputed bdp/fdp_rev, uncapped resid-desc scan
+        std::map<std::pair<int, int>, double> res_ew;
+        for (size_t ci = 0; ci < M; ++ci) {
+            double resid = std::max(0.0, y[ci] - lam_vec[ci]);
+            if (resid <= 1e-6) continue;
+            const auto& m = classes[ci];
+            for (size_t k = 0; k + 1 < m.path.size(); ++k) res_ew[{m.path[k], m.path[k + 1]}] += resid;
+            for (size_t k = 0; k + 1 < m.mate_path.size(); ++k) res_ew[{m.mate_path[k], m.mate_path[k + 1]}] += resid;
+        }
+        std::vector<std::tuple<double, int, int>> seed_edges;
+        for (const auto& kv : res_ew) {
+            if (kv.second >= 2.0) seed_edges.push_back({kv.second, kv.first.first, kv.first.second});
+        }
+        if (!seed_edges.empty()) {
+            // Deterministic total order: resid desc, u asc, v asc (matches Python sorted!)
+            std::sort(seed_edges.begin(), seed_edges.end(), [](const auto& a, const auto& b) {
+                if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) > std::get<0>(b);
+                if (std::get<1>(a) != std::get<1>(b)) return std::get<1>(a) < std::get<1>(b);
+                return std::get<2>(a) < std::get<2>(b);
+            });
+            auto edge_step = [&](int u, int v) -> double {
+                auto ri = res_ew.find({u, v});
+                auto oi = dag.edge_counts.find({u, v});
+                return std::log((ri != res_ew.end() ? ri->second : 0.0) +
+                                0.15 * (oi != dag.edge_counts.end() ? oi->second : 0.0) + 1.0) - 0.5;
+            };
+            // Precompute bdp (start -> u) and fdp_rev (v -> end) ONCE in O(V+E), unreachable initialized to -1e18!
+            int n_v = dag.n_nodes;
+            std::vector<double> bdp(n_v, -1e18), fdp_rev(n_v, -1e18);
+            std::vector<int> bprv(n_v, -1), fnxt(n_v, -1);
+            for (int s = 0; s < n_v; ++s) {
+                if (dag.is_start[s]) bdp[s] = std::log(dag.node_counts[s] + 1.0);
             }
-            int best_u = -1, best_v = -1;
-            double best_res = 0.5;
-            for (const auto& kv : res_ew) {
-                if (kv.second > best_res) {
-                    best_res = kv.second;
-                    best_u = kv.first.first;
-                    best_v = kv.first.second;
+            for (int u = 0; u < n_v; ++u) {
+                if (bdp[u] <= -1e17) continue;
+                for (int v : dag.edges[u]) {
+                    double cand = bdp[u] + edge_step(u, v);
+                    if (cand > bdp[v]) { bdp[v] = cand; bprv[v] = u; }
                 }
             }
-            if (best_u >= 0) {
-                // Backward DP from start_nodes -> best_u maximizing sum of log(1 + res_edge + 0.15*obs_edge)
-                // (tie-broken by longer full-length coverage rather than short Z(p)!)
-                std::vector<double> bdp(dag.n_nodes, -1e18);
-                std::vector<int> bprv(dag.n_nodes, -1);
-                for (int s = 0; s <= best_u; ++s) {
-                    if (dag.is_start[s]) bdp[s] = std::log(dag.node_counts[s] + 1.0);
+            for (int e = n_v - 1; e >= 0; --e) {
+                if (dag.is_end[e]) fdp_rev[e] = 0.0;
+                for (int v : dag.edges[e]) {
+                    if (fdp_rev[v] <= -1e17) continue;
+                    double cand = edge_step(e, v) + fdp_rev[v];
+                    if (cand > fdp_rev[e]) { fdp_rev[e] = cand; fnxt[e] = v; }
                 }
-                for (int u = 0; u < best_u; ++u) {
-                    if (bdp[u] <= -1e17) continue;
-                    for (int v : dag.edges[u]) {
-                        if (v > best_u) continue;
-                        double re = res_ew.count({u, v}) ? res_ew[{u, v}] : 0.0;
-                        double oe = dag.edge_counts.count({u, v}) ? dag.edge_counts.at({u, v}) : 0.0;
-                        // Prefer edges with high residual flow (and actual observed support!)
-                        double step = std::log(re + 0.15 * oe + 1.0) - 0.5;
-                        if (bdp[u] + step > bdp[v]) { bdp[v] = bdp[u] + step; bprv[v] = u; }
-                    }
-                }
-                // Forward DP from best_v -> end_nodes
-                std::vector<double> fdp(dag.n_nodes, -1e18);
-                std::vector<int> fprv(dag.n_nodes, -1);
-                fdp[best_v] = std::log(dag.node_counts[best_v] + 1.0);
-                for (int u = best_v; u < dag.n_nodes; ++u) {
-                    if (fdp[u] <= -1e17) continue;
-                    for (int v : dag.edges[u]) {
-                        double re = res_ew.count({u, v}) ? res_ew[{u, v}] : 0.0;
-                        double oe = dag.edge_counts.count({u, v}) ? dag.edge_counts.at({u, v}) : 0.0;
-                        double step = std::log(re + 0.15 * oe + 1.0) - 0.5;
-                        if (fdp[u] + step > fdp[v]) { fdp[v] = fdp[u] + step; fprv[v] = u; }
-                    }
-                }
-                int best_end = -1;
-                double best_fsc = -1e18;
-                for (int e = best_v; e < dag.n_nodes; ++e) {
-                    if (dag.is_end[e] && fdp[e] > best_fsc) { best_fsc = fdp[e]; best_end = e; }
-                }
-                if (bdp[best_u] > -1e17 && best_end >= 0) {
-                    std::vector<int> p_pre, p_suf;
-                    for (int cur = best_u; cur != -1; cur = bprv[cur]) p_pre.push_back(cur);
-                    std::reverse(p_pre.begin(), p_pre.end());
-                    for (int cur = best_end; cur != -1; cur = fprv[cur]) p_suf.push_back(cur);
-                    std::reverse(p_suf.begin(), p_suf.end());
-                    std::vector<int> p_flow = p_pre;
-                    p_flow.insert(p_flow.end(), p_suf.begin(), p_suf.end());
-                    if (!active_set.count(p_flow) && p_flow != p_dp && p_flow != best_fl) {
-                        proposals.push_back(std::move(p_flow));
-                    }
+            }
+            for (const auto& se : seed_edges) {
+                int su = std::get<1>(se), sv = std::get<2>(se);
+                if (su < 0 || sv < 0 || su >= n_v || sv >= n_v) continue;
+                if (bdp[su] <= -1e17 || fdp_rev[sv] <= -1e17) continue;
+                std::vector<int> p_pre, p_suf;
+                for (int cur = su; cur != -1; cur = bprv[cur]) p_pre.push_back(cur);
+                std::reverse(p_pre.begin(), p_pre.end());
+                if (p_pre.empty() || !dag.is_start[p_pre.front()]) continue;
+                for (int cur = sv; cur != -1; cur = fnxt[cur]) p_suf.push_back(cur);
+                if (p_suf.empty() || !dag.is_end[p_suf.back()]) continue;
+                std::vector<int> p_flow = p_pre;
+                p_flow.insert(p_flow.end(), p_suf.begin(), p_suf.end());
+                if (!active_set.count(p_flow) && p_flow != p_dp && p_flow != best_fl) {
+                    proposals.push_back(std::move(p_flow));
+                    break;
                 }
             }
         }
@@ -1483,8 +1473,22 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         cur_mdl = fullspace_mdl(dag, active_paths, K_cols, y, lam0, theta, theta0);
     }
 
-    // 2-Opt Bridge Swap Polishing (runtime guard: skip quadratic pair scan on giant >32-isoform repeat tangles)
+    // 2-Opt Bridge Swap Polishing (locally bridged: pairing-distinguishing observed MEU OR PE-channel insert bound)
     if (active_paths.size() >= 2 && active_paths.size() <= 32) {
+        // Compute max_pe_ins_bp strictly over paired-end channels present at this locus (ONT never inflates PE loci!)
+        std::set<int> pe_chs_present;
+        for (const auto& cm : classes) {
+            if ((cm.channel_id % 2) == 1 || !cm.mate_path.empty()) pe_chs_present.insert(cm.channel_id);
+        }
+        double max_pe_ins_bp = 0.0;
+        for (int ch : pe_chs_present) {
+            auto it = eff_ch_models.find(ch);
+            if (it != eff_ch_models.end()) {
+                for (const auto& bw : it->second.bins) {
+                    if (bw.prob > 0.0 && bw.len_bp > max_pe_ins_bp) max_pe_ins_bp = bw.len_bp;
+                }
+            }
+        }
         bool swapped = true;
         int swap_guard = 0;
         while (swapped && swap_guard++ < 32) {
@@ -1506,6 +1510,37 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                         std::vector<int> q2(p2.begin(), p2.begin() + i2);
                         q2.insert(q2.end(), p1.begin() + i1, p1.end());
                         if (q1 == p1 || q1 == p2 || active_set.count(q1) || active_set.count(q2)) continue;
+
+                        bool has_obs_bridge = false;
+                        int lb1 = i1, lb2 = i2;
+                        while (lb1 > 0 && lb2 > 0 && p1[lb1 - 1] == p2[lb2 - 1]) { --lb1; --lb2; }
+                        int rb1 = i1, rb2 = i2;
+                        while (rb1 + 1 < static_cast<int>(p1.size()) && rb2 + 1 < static_cast<int>(p2.size()) && p1[rb1 + 1] == p2[rb2 + 1]) { ++rb1; ++rb2; }
+                        double bridge_bp = 0.0;
+                        for (int bi = lb1; bi <= rb1; ++bi) bridge_bp += dag.lengths[p1[bi]];
+                        if (max_pe_ins_bp > 0.0 && bridge_bp <= max_pe_ins_bp) {
+                            has_obs_bridge = true;
+                        } else {
+                            std::set<int> s_pre1(p1.begin(), p1.begin() + i1), s_pre2(p2.begin(), p2.begin() + i2);
+                            std::set<int> s_suf1(p1.begin() + i1 + 1, p1.end()), s_suf2(p2.begin() + i2 + 1, p2.end());
+                            std::set<int> exc_pre, exc_suf;
+                            for (int x : s_pre1) if (!s_pre2.count(x)) exc_pre.insert(x);
+                            for (int x : s_pre2) if (!s_pre1.count(x)) exc_pre.insert(x);
+                            for (int x : s_suf1) if (!s_suf2.count(x)) exc_suf.insert(x);
+                            for (int x : s_suf2) if (!s_suf1.count(x)) exc_suf.insert(x);
+                            if (!exc_pre.empty() && !exc_suf.empty()) {
+                                for (const auto& m : classes) {
+                                    bool hp = false, hs = false;
+                                    for (int x : m.path) { if (exc_pre.count(x)) hp = true; if (exc_suf.count(x)) hs = true; }
+                                    for (int x : m.mate_path) { if (exc_pre.count(x)) hp = true; if (exc_suf.count(x)) hs = true; }
+                                    if (!(hp && hs)) continue;
+                                    bool ca = meu_compatible(m, p1) || meu_compatible(m, p2);
+                                    bool cs = meu_compatible(m, q1) || meu_compatible(m, q2);
+                                    if (ca != cs) { has_obs_bridge = true; break; }
+                                }
+                            }
+                        }
+                        if (!has_obs_bridge) continue;
 
                         auto cand_p = active_paths;
                         cand_p[i] = q1; cand_p[j] = q2;

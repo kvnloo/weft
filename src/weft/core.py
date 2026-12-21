@@ -955,56 +955,54 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
             if m.mate_path:
                 for k in range(len(m.mate_path) - 1):
                     res_ew[(m.mate_path[k], m.mate_path[k + 1])] += resid
-        best_u, best_v, best_res = -1, -1, 0.5
-        for (eu, ev) in sorted(res_ew.keys()):
-            if res_ew[(eu, ev)] > best_res:
-                best_res = res_ew[(eu, ev)]
-                best_u, best_v = eu, ev
-        if best_u >= 0:
+        seed_edges = [(rv, eu, ev) for (eu, ev), rv in res_ew.items() if rv >= 2.0]
+        if seed_edges:
+            seed_edges.sort(key=lambda t: (-t[0], t[1], t[2]))
             bdp = [-1e18] * n
             bprv = [-1] * n
-            for s in range(best_u + 1):
+            for s in range(n):
                 if s in dag.start_nodes:
                     bdp[s] = math.log(float(dag.node_counts[s]) + 1.0)
-            for u in range(best_u):
+            for u in range(n):
                 if bdp[u] <= -1e17:
                     continue
                 for v in dag.edges.get(u, []):
-                    if v > best_u:
-                        continue
                     step = math.log(res_ew.get((u, v), 0.0) + 0.15 * pruned_ew.get((u, v), 0.0) + 1.0) - 0.5
                     if bdp[u] + step > bdp[v]:
                         bdp[v] = bdp[u] + step
                         bprv[v] = u
-            fdp = [-1e18] * n
-            fprv = [-1] * n
-            fdp[best_v] = math.log(float(dag.node_counts[best_v]) + 1.0)
-            for u in range(best_v, n):
-                if fdp[u] <= -1e17:
+            fdp_rev = [-1e18] * n
+            fnxt = [-1] * n
+            for e in range(n - 1, -1, -1):
+                if e in dag.end_nodes:
+                    fdp_rev[e] = 0.0
+                for v in dag.edges.get(e, []):
+                    if fdp_rev[v] <= -1e17:
+                        continue
+                    step = math.log(res_ew.get((e, v), 0.0) + 0.15 * pruned_ew.get((e, v), 0.0) + 1.0) - 0.5
+                    if step + fdp_rev[v] > fdp_rev[e]:
+                        fdp_rev[e] = step + fdp_rev[v]
+                        fnxt[e] = v
+            for _rv, su, sv in seed_edges:
+                if bdp[su] <= -1e17 or fdp_rev[sv] <= -1e17:
                     continue
-                for v in dag.edges.get(u, []):
-                    step = math.log(res_ew.get((u, v), 0.0) + 0.15 * pruned_ew.get((u, v), 0.0) + 1.0) - 0.5
-                    if fdp[u] + step > fdp[v]:
-                        fdp[v] = fdp[u] + step
-                        fprv[v] = u
-            best_end, best_fsc = -1, -1e18
-            for e in range(best_v, n):
-                if e in dag.end_nodes and fdp[e] > best_fsc:
-                    best_fsc = fdp[e]
-                    best_end = e
-            if bdp[best_u] > -1e17 and best_end >= 0:
-                p_pre, p_suf = [], []
-                cur = best_u
+                p_pre = []
+                cur = su
                 while cur != -1:
                     p_pre.append(cur); cur = bprv[cur]
                 p_pre.reverse()
-                cur = best_end
+                if not p_pre or p_pre[0] not in dag.start_nodes:
+                    continue
+                p_suf = []
+                cur = sv
                 while cur != -1:
-                    p_suf.append(cur); cur = fprv[cur]
-                p_suf.reverse()
+                    p_suf.append(cur); cur = fnxt[cur]
+                if not p_suf or p_suf[-1] not in dag.end_nodes:
+                    continue
                 p_flow = tuple(p_pre + p_suf)
                 if p_flow not in active_set and p_flow != p_dp and p_flow != best_fl:
                     proposals.append(p_flow)
+                    break
         if not proposals:
             break
 
@@ -1061,8 +1059,10 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
         theta, th0 = _fit_em(K_cols)
         cur_mdl = _mdl(active_paths, K_cols, theta, th0)
 
-    # 2-opt bridge swap polishing (runtime guard: skip quadratic pair scan on giant >32-isoform repeat tangles)
+    # 2-opt bridge swap polishing (locally bridged: pairing-distinguishing observed MEU OR PE-channel insert bound)
     if 2 <= len(active_paths) <= 32:
+        has_pe_loc = any(m.mate_path is not None and len(m.mate_path) > 0 for m in classes)
+        max_pe_ins_bp = max((float(fl) for fl, w in frag_bins if w > 0.0), default=0.0) if has_pe_loc else 0.0
         swapped = True
         sw_pass = 0
         while swapped and sw_pass < 32:
@@ -1077,6 +1077,33 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
                             i2 = p2.index(b)
                             q1, q2 = p1[:i1] + p2[i2:], p2[:i2] + p1[i1:]
                             if q1 in (p1, p2) or q1 in active_set or q2 in active_set:
+                                continue
+                            has_obs_bridge = False
+                            lb1, lb2 = i1, i2
+                            while lb1 > 0 and lb2 > 0 and p1[lb1 - 1] == p2[lb2 - 1]:
+                                lb1 -= 1; lb2 -= 1
+                            rb1, rb2 = i1, i2
+                            while rb1 + 1 < len(p1) and rb2 + 1 < len(p2) and p1[rb1 + 1] == p2[rb2 + 1]:
+                                rb1 += 1; rb2 += 1
+                            bridge_bp = sum(float(dag.lengths[p1[bi]]) for bi in range(lb1, rb1 + 1))
+                            if max_pe_ins_bp > 0.0 and bridge_bp <= max_pe_ins_bp:
+                                has_obs_bridge = True
+                            else:
+                                s_pre1, s_pre2 = set(p1[:i1]), set(p2[:i2])
+                                s_suf1, s_suf2 = set(p1[i1 + 1:]), set(p2[i2 + 1:])
+                                exc_pre = s_pre1 ^ s_pre2
+                                exc_suf = s_suf1 ^ s_suf2
+                                if exc_pre and exc_suf:
+                                    for m in classes:
+                                        ns = set(m.path) | (set(m.mate_path) if m.mate_path else set())
+                                        if not ((ns & exc_pre) and (ns & exc_suf)):
+                                            continue
+                                        ca = _meu_compatible(m, p1) or _meu_compatible(m, p2)
+                                        cs = _meu_compatible(m, q1) or _meu_compatible(m, q2)
+                                        if ca != cs:
+                                            has_obs_bridge = True
+                                            break
+                            if not has_obs_bridge:
                                 continue
                             c_p = list(active_paths); c_p[i], c_p[j] = q1, q2
                             c_K = list(K_cols); c_K[i], c_K[j] = _build_K(q1), _build_K(q2)
