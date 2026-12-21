@@ -1,5 +1,7 @@
 """Native UMI Consensus-Union Lift & Adaptive PCR Jackpot Defense for WEFT."""
 from __future__ import annotations
+from bisect import bisect_left
+from operator import lt
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 import math
@@ -51,7 +53,7 @@ def umi_consensus_union(
     """
     by_cell: Dict[int, Dict[str, List[dict]]] = defaultdict(lambda: defaultdict(list))
     for r in raw_reads:
-        by_cell[int(r.get("cell_id", 0))][str(r["umi"])].append(r)
+        by_cell[int(r.get("cell_id", 0))][str(r["umi"]).upper()].append(r)
 
     umi_space = float(4 ** min(umi_len, 12))
     meus: List[MEU] = []
@@ -59,15 +61,18 @@ def umi_consensus_union(
     n_merged = 0
     n_final_mols = 0
 
+    def _path_rank_key(path: Tuple[int, ...], count: int) -> Tuple[int, int, Tuple[int, ...]]:
+        return (-count, -len(path), path)
+
     def _cluster_dominant_path(reads: List[dict]) -> Tuple[int, ...]:
         counts: Dict[Tuple[int, ...], int] = defaultdict(int)
         for r in reads:
-            p = tuple(r["path"])
+            p = tuple(int(node) for node in r["path"])
             if p:
                 counts[p] += 1
         if not counts:
             return ()
-        return max(counts.items(), key=lambda kv: (kv[1], len(kv[0])))[0]
+        return min(counts.items(), key=lambda kv: _path_rank_key(kv[0], kv[1]))[0]
 
     for cid, umap in by_cell.items():
         n_raw_umis += len(umap)
@@ -110,19 +115,84 @@ def umi_consensus_union(
         w_mult = (-math.log(1.0 - f_occ) / f_occ) if f_occ > 1e-6 else 1.0
 
         for u, reads in active_parents.items():
-            # Keep only reads compatible with the cluster's dominant path before taking union
-            dom_p = _cluster_dominant_path(reads)
-            if not dom_p:
+            # Build a pairwise mutually compatible union anchored at dom_p using sorted
+            # disjoint spans [iv_starts[k], iv_ends[k]] plus a shared successor map `succ`
+            # and accepted node set `out_nodes`. Compatibility check and `succ` update are
+            # O(|p| + log K) with no tuple rebuilds or per-interval rescans (list slice
+            # insert on iv_starts/iv_ends remains O(K) C memmove in the worst case).
+            by_path: Dict[Tuple[int, ...], List[dict]] = {}
+            empty_reads: List[dict] = []
+            for r in reads:
+                p = tuple(int(node) for node in r["path"])
+                if not p:
+                    empty_reads.append(r)
+                    continue
+                if len(p) > 1 and not all(map(lt, p, p[1:])):
+                    p = tuple(sorted(set(p)))
+                bucket = by_path.get(p)
+                if bucket is None:
+                    by_path[p] = [r]
+                else:
+                    bucket.append(r)
+            if not by_path:
                 continue
-            compat_reads = [r for r in reads if _paths_compatible(tuple(r["path"]), dom_p)]
-            if not compat_reads:
-                compat_reads = reads
-            # Stitch compatible overlapping segments (guaranteed no conflicting alternative exons!)
-            union_nodes: set[int] = set()
-            for r in compat_reads:
-                for node in r["path"]:
-                    union_nodes.add(int(node))
-            stitched = tuple(sorted(union_nodes))
+            ordered = sorted(by_path.keys(), key=lambda pk: _path_rank_key(pk, len(by_path[pk])))
+            iv_starts: List[int] = []
+            iv_ends: List[int] = []
+            out_nodes: set[int] = set()
+            succ: Dict[int, int] = {}
+            compat_reads: List[dict] = list(empty_reads)
+            for p in ordered:
+                p_lo, p_hi = p[0], p[-1]
+                n_p = len(p)
+                idx = bisect_left(iv_ends, p_lo)
+                end_idx = idx
+                compatible = True
+                j = 0
+                n_iv = len(iv_starts)
+                while end_idx < n_iv and iv_starts[end_idx] <= p_hi:
+                    iv_lo = iv_starts[end_idx]
+                    iv_hi = iv_ends[end_idx]
+                    ov_lo = p_lo if p_lo >= iv_lo else iv_lo
+                    ov_hi = p_hi if p_hi <= iv_hi else iv_hi
+                    while j < n_p and p[j] < ov_lo:
+                        j += 1
+                    if j >= n_p:
+                        compatible = False
+                        break
+                    cur = p[j]
+                    if iv_lo < ov_lo:
+                        if cur != ov_lo or cur not in out_nodes:
+                            compatible = False
+                            break
+                    elif cur != iv_lo:
+                        compatible = False
+                        break
+                    while cur < ov_hi:
+                        nxt = succ.get(cur)
+                        j += 1
+                        if nxt is None or nxt > ov_hi or j >= n_p or p[j] != nxt:
+                            compatible = False
+                            break
+                        cur = nxt
+                    if not compatible:
+                        break
+                    end_idx += 1
+                if not compatible:
+                    continue
+                compat_reads.extend(by_path[p])
+                out_nodes.update(p)
+                for i in range(n_p - 1):
+                    succ[p[i]] = p[i + 1]
+                if idx == end_idx:
+                    iv_starts.insert(idx, p_lo)
+                    iv_ends.insert(idx, p_hi)
+                else:
+                    merged_lo = p_lo if p_lo < iv_starts[idx] else iv_starts[idx]
+                    merged_hi = p_hi if p_hi > iv_ends[end_idx - 1] else iv_ends[end_idx - 1]
+                    iv_starts[idx:end_idx] = [merged_lo]
+                    iv_ends[idx:end_idx] = [merged_hi]
+            stitched = tuple(sorted(out_nodes))
             n_copies = len(compat_reads)
             base_err = float(np.median([r.get("err_rate", 0.005) for r in compat_reads]))
             eff_err = max(1e-6, base_err ** min(n_copies, 3))
