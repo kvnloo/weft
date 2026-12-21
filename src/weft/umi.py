@@ -1,6 +1,7 @@
 """Native UMI Consensus-Union Lift & Adaptive PCR Jackpot Defense for WEFT."""
 from __future__ import annotations
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
+from operator import lt
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 import math
@@ -115,8 +116,10 @@ def umi_consensus_union(
 
         for u, reads in active_parents.items():
             # Build a pairwise mutually compatible union anchored at dom_p using sorted
-            # disjoint merged intervals so mutually exclusive extensions cannot stitch
-            # into a chimeric isoform while staying O(P log P) on degenerate UMIs.
+            # disjoint spans [iv_starts[k], iv_ends[k]] plus a shared successor map `succ`
+            # and accepted node set `out_nodes`. Compatibility check and `succ` update are
+            # O(|p| + log K) with no tuple rebuilds or per-interval rescans (list slice
+            # insert on iv_starts/iv_ends remains O(K) C memmove in the worst case).
             by_path: Dict[Tuple[int, ...], List[dict]] = {}
             empty_reads: List[dict] = []
             for r in reads:
@@ -124,6 +127,8 @@ def umi_consensus_union(
                 if not p:
                     empty_reads.append(r)
                     continue
+                if len(p) > 1 and not all(map(lt, p, p[1:])):
+                    p = tuple(sorted(set(p)))
                 bucket = by_path.get(p)
                 if bucket is None:
                     by_path[p] = [r]
@@ -132,41 +137,62 @@ def umi_consensus_union(
             if not by_path:
                 continue
             ordered = sorted(by_path.keys(), key=lambda pk: _path_rank_key(pk, len(by_path[pk])))
-            # Each entry is (lo, hi, sorted_unique_nodes) with strictly separated spans.
-            intervals: List[Tuple[int, int, Tuple[int, ...]]] = []
+            iv_starts: List[int] = []
             iv_ends: List[int] = []
+            out_nodes: set[int] = set()
+            succ: Dict[int, int] = {}
             compat_reads: List[dict] = list(empty_reads)
             for p in ordered:
                 p_lo, p_hi = p[0], p[-1]
+                n_p = len(p)
                 idx = bisect_left(iv_ends, p_lo)
                 end_idx = idx
                 compatible = True
-                while end_idx < len(intervals) and intervals[end_idx][0] <= p_hi:
-                    iv_lo, iv_hi, iv_nodes = intervals[end_idx]
+                j = 0
+                n_iv = len(iv_starts)
+                while end_idx < n_iv and iv_starts[end_idx] <= p_hi:
+                    iv_lo = iv_starts[end_idx]
+                    iv_hi = iv_ends[end_idx]
                     ov_lo = p_lo if p_lo >= iv_lo else iv_lo
                     ov_hi = p_hi if p_hi <= iv_hi else iv_hi
-                    a = bisect_left(iv_nodes, ov_lo)
-                    b = bisect_right(iv_nodes, ov_hi)
-                    if tuple(x for x in p if ov_lo <= x <= ov_hi) != iv_nodes[a:b]:
+                    while j < n_p and p[j] < ov_lo:
+                        j += 1
+                    if j >= n_p:
                         compatible = False
+                        break
+                    cur = p[j]
+                    if iv_lo < ov_lo:
+                        if cur != ov_lo or cur not in out_nodes:
+                            compatible = False
+                            break
+                    elif cur != iv_lo:
+                        compatible = False
+                        break
+                    while cur < ov_hi:
+                        nxt = succ.get(cur)
+                        j += 1
+                        if nxt is None or nxt > ov_hi or j >= n_p or p[j] != nxt:
+                            compatible = False
+                            break
+                        cur = nxt
+                    if not compatible:
                         break
                     end_idx += 1
                 if not compatible:
                     continue
                 compat_reads.extend(by_path[p])
+                out_nodes.update(p)
+                for i in range(n_p - 1):
+                    succ[p[i]] = p[i + 1]
                 if idx == end_idx:
-                    p_nodes = p if (len(p) <= 1 or all(p[i] < p[i + 1] for i in range(len(p) - 1))) else tuple(sorted(set(p)))
-                    intervals.insert(idx, (p_lo, p_hi, p_nodes))
+                    iv_starts.insert(idx, p_lo)
                     iv_ends.insert(idx, p_hi)
                 else:
-                    merged_lo = p_lo if p_lo < intervals[idx][0] else intervals[idx][0]
-                    merged_hi = p_hi if p_hi > intervals[end_idx - 1][1] else intervals[end_idx - 1][1]
-                    merged_set = set(p)
-                    for k in range(idx, end_idx):
-                        merged_set.update(intervals[k][2])
-                    intervals[idx:end_idx] = [(merged_lo, merged_hi, tuple(sorted(merged_set)))]
+                    merged_lo = p_lo if p_lo < iv_starts[idx] else iv_starts[idx]
+                    merged_hi = p_hi if p_hi > iv_ends[end_idx - 1] else iv_ends[end_idx - 1]
+                    iv_starts[idx:end_idx] = [merged_lo]
                     iv_ends[idx:end_idx] = [merged_hi]
-            stitched = tuple(node for _, _, iv_nodes in intervals for node in iv_nodes)
+            stitched = tuple(sorted(out_nodes))
             n_copies = len(compat_reads)
             base_err = float(np.median([r.get("err_rate", 0.005) for r in compat_reads]))
             eff_err = max(1e-6, base_err ** min(n_copies, 3))

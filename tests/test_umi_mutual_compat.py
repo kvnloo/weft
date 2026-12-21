@@ -116,3 +116,40 @@ def test_umi_interval_merge_matches_pairwise_reference_on_degenerate_clusters() 
     meus_big, _ = umi_consensus_union(big_reads, umi_len=8)
     assert len(meus_big) == 1
     assert len(meus_big[0].path) == 2000
+
+
+def test_umi_degenerate_chained_and_rejected_long_stress() -> None:
+    import time
+
+    chained = [{"umi": "NNNNNNNN", "path": (i, i + 1), "cell_id": 0} for i in range(2000)]
+    t0 = time.perf_counter()
+    meus_c, _ = umi_consensus_union(chained, umi_len=8)
+    dt_c = time.perf_counter() - t0
+    assert len(meus_c) == 1
+    assert meus_c[0].path == tuple(range(2001))
+    assert dt_c < 2.0, f"chained probe too slow: {dt_c:.3f}s"
+
+    base_nodes = tuple(range(2000))
+    rej_reads = []
+    for i in range(1000):
+        rej_reads.append({"umi": "NNNNNNNN", "path": (2 * i, 2 * i + 1), "cell_id": 0})
+        rej_reads.append({"umi": "NNNNNNNN", "path": (2 * i, 2 * i + 1), "cell_id": 0})
+    for k in range(1000):
+        bad_span = base_nodes[:-1] + (2000 + k,)
+        rej_reads.append({"umi": "NNNNNNNN", "path": bad_span, "cell_id": 0})
+    t0 = time.perf_counter()
+    meus_r, _ = umi_consensus_union(rej_reads, umi_len=8)
+    dt_r = time.perf_counter() - t0
+    assert len(meus_r) == 1
+    assert meus_r[0].path == base_nodes
+    assert dt_r < 5.0, f"rejected_long probe too slow: {dt_r:.3f}s"
+
+
+def test_umi_normalizes_non_ascending_paths() -> None:
+    reads = [
+        {"umi": "ACGTACGT", "path": (3, 1, 2, 2), "cell_id": 0},
+        {"umi": "ACGTACGT", "path": (2, 3, 4), "cell_id": 0},
+    ]
+    meus, _ = umi_consensus_union(reads, umi_len=8)
+    assert len(meus) == 1
+    assert meus[0].path == (1, 2, 3, 4)
