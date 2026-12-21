@@ -1232,7 +1232,7 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
     for (auto& v : locus_isos) for (auto& x : v) raw_out.push_back(std::move(x));
     if (raw_out.size() <= 1) return raw_out;
 
-    // 5. Indexed O(M) cross-locus post-polish deduplication & 5'-truncation absorption (explicit k_use = 15!)
+    // 5. Indexed O(M) cross-locus post-polish deduplication & 5'-truncation absorption (calibrated k_cl = km + derived max_anc_gap)
     std::sort(raw_out.begin(), raw_out.end(), [](const LRDeNovoIsoform& a, const LRDeNovoIsoform& b) {
         if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
         if (a.support != b.support) return a.support > b.support;
@@ -1243,10 +1243,14 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
     kept.reserve(raw_out.size());
     std::unordered_map<uint64_t, std::vector<uint32_t>> g_inv;
     std::unordered_map<uint32_t, uint32_t> g_votes;
+    const int k_cl = km;
+    const double e_cl_gap = std::max(0.002, std::min(0.25, eps_cal));
+    const int32_t max_anc_gap = std::max<int32_t>(
+        150, static_cast<int32_t>(std::ceil((3.0 * std::log(1e4)) / std::pow(1.0 - e_cl_gap, static_cast<double>(k_cl)))));
 
     for (auto& x : raw_out) {
         std::vector<LRMinHit> xm;
-        lr_extract_minimizers(x.seq, 15, 5, xm);
+        lr_extract_minimizers(x.seq, k_cl, 5, xm);
         bool absorbed = false;
         std::vector<uint32_t> cands;
         if (kept.size() <= 32) {
@@ -1265,15 +1269,16 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
         for (uint32_t gi : cands) {
             auto& g = kept[gi];
             bool rc_d = false;
-            auto ch = lr_chain_read_to_map(xm, static_cast<uint32_t>(x.seq.size()), g.mm, 15, allow_rc, rc_d);
+            auto ch = lr_chain_read_to_map(xm, static_cast<uint32_t>(x.seq.size()), g.mm, k_cl, allow_rc, rc_d);
             if (ch.size() < 5) continue;
             int32_t ql = static_cast<int32_t>(x.seq.size()), tl = static_cast<int32_t>(g.iso.seq.size());
-            int32_t qspan = ch.back().q - ch.front().q + 15;
+            int32_t qspan = ch.back().q - ch.front().q + k_cl;
             int32_t q_l = ch.front().q, t_l = ch.front().t;
-            int32_t q_r = ql - (ch.back().q + 15), t_r = tl - (ch.back().t + 15);
+            int32_t q_r = ql - (ch.back().q + k_cl), t_r = tl - (ch.back().t + k_cl);
             bool no_gap = (qspan >= static_cast<int32_t>(0.85 * ql) && static_cast<int32_t>(ch.size()) * 90 >= qspan && q_l <= 110 && q_r <= 110 && std::min(t_l, t_r) <= 130);
             for (size_t a = 0; no_gap && a + 1 < ch.size(); ++a) {
-                if (std::abs((ch[a + 1].q - ch[a].q) - (ch[a + 1].t - ch[a].t)) > 20) no_gap = false;
+                int32_t dq_a = ch[a + 1].q - ch[a].q, dt_a = ch[a + 1].t - ch[a].t;
+                if (std::abs(dq_a - dt_a) > 20 || std::max(dq_a, dt_a) > max_anc_gap) no_gap = false;
             }
             if (no_gap && (qspan >= static_cast<int32_t>(0.85 * tl) || x.support < 0.40 * g.iso.support)) {
                 int64_t sgn = rc_d ? -1 : 1;
@@ -1290,7 +1295,7 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
             GItem gi;
             gi.iso = std::move(x);
             gi.m = std::move(xm);
-            gi.mm.build(gi.m, static_cast<uint32_t>(gi.iso.seq.size()), 15);
+            gi.mm.build(gi.m, static_cast<uint32_t>(gi.iso.seq.size()), k_cl);
             for (const auto& kv : gi.mm.by_h) {
                 auto& gv = g_inv[kv.first];
                 if (gv.size() < 64) gv.push_back(new_gi);

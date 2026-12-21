@@ -1,5 +1,5 @@
 {
-  "version": "0.8.2",
+  "version": "0.8.3",
   "hardware": "32-vCPU x86_64 + NVIDIA H100 80GB",
   "incumbent_versions": {
     "StringTie": "3.0.3",
@@ -2528,6 +2528,466 @@
         "k_used": 13,
         "n_tx": 57,
         "routed_lr": true
+      }
+    }
+  },
+  "v083_cross_locus_dedup": {
+    "asan": {
+      "ok": true
+    },
+    "lr": {
+      "human_grch38_chr22_ont": {
+        "v082": {
+          "n_contigs": 136,
+          "ref_tx_recalled_85pct": 134,
+          "n_ref_tx": 158,
+          "sens": 84.81,
+          "prec": 100.0,
+          "f1": 91.78,
+          "chimera_pct": 0.0,
+          "redundancy": 1.01,
+          "exact_count": 134
+        },
+        "v083": {
+          "n_contigs": 136,
+          "ref_tx_recalled_85pct": 134,
+          "n_ref_tx": 158,
+          "sens": 84.81,
+          "prec": 100.0,
+          "f1": 91.78,
+          "chimera_pct": 0.0,
+          "redundancy": 1.01,
+          "exact_count": 134
+        },
+        "base_wall_runs": [
+          2.628,
+          2.887,
+          2.816
+        ],
+        "head_wall_runs": [
+          3.16,
+          3.346,
+          2.999
+        ],
+        "base_rss_runs": [
+          288.1,
+          289.1,
+          289.8
+        ],
+        "head_rss_runs": [
+          286.2,
+          286.9,
+          288.6
+        ]
+      },
+      "lexogen_sirv_ont": {
+        "v082": {
+          "n_contigs": 57,
+          "ref_tx_recalled_85pct": 52,
+          "n_ref_tx": 69,
+          "sens": 75.36,
+          "prec": 100.0,
+          "f1": 85.95,
+          "chimera_pct": 0.0,
+          "redundancy": 1.1,
+          "exact_count": 52
+        },
+        "v083": {
+          "n_contigs": 57,
+          "ref_tx_recalled_85pct": 52,
+          "n_ref_tx": 69,
+          "sens": 75.36,
+          "prec": 100.0,
+          "f1": 85.95,
+          "chimera_pct": 0.0,
+          "redundancy": 1.1,
+          "exact_count": 52
+        },
+        "base_wall_runs": [
+          1.43,
+          1.475,
+          1.425
+        ],
+        "head_wall_runs": [
+          1.454,
+          1.32,
+          1.207
+        ],
+        "base_rss_runs": [
+          200.3,
+          200.7,
+          200.3
+        ],
+        "head_rss_runs": [
+          200.5,
+          200.1,
+          200.2
+        ]
+      },
+      "real_minion_50k_stratified_SRR12961088": {
+        "v082": {
+          "n_contigs": 90,
+          "ref_tx_recalled_85pct": 18,
+          "n_ref_tx": 69,
+          "sens": 26.09,
+          "prec": 25.56,
+          "f1": 25.82,
+          "chimera_pct": 3.33,
+          "redundancy": 5.0,
+          "exact_count": 0
+        },
+        "v083": {
+          "n_contigs": 82,
+          "ref_tx_recalled_85pct": 18,
+          "n_ref_tx": 69,
+          "sens": 26.09,
+          "prec": 26.83,
+          "f1": 26.45,
+          "chimera_pct": 3.66,
+          "redundancy": 4.56,
+          "exact_count": 0
+        },
+        "base_wall_runs": [
+          7.953,
+          7.104,
+          7.295
+        ],
+        "head_wall_runs": [
+          7.807,
+          7.294,
+          7.81
+        ],
+        "base_rss_runs": [
+          522.0,
+          527.3,
+          521.6
+        ],
+        "head_rss_runs": [
+          524.6,
+          525.0,
+          525.2
+        ]
+      },
+      "real_minion_25k_prefix_SRR12961088": {
+        "v082": {
+          "n_contigs": 8,
+          "ref_tx_recalled_85pct": 2,
+          "n_ref_tx": 69,
+          "sens": 2.9,
+          "prec": 37.5,
+          "f1": 5.38,
+          "chimera_pct": 0.0,
+          "redundancy": 4.0,
+          "exact_count": 0
+        },
+        "v083": {
+          "n_contigs": 8,
+          "ref_tx_recalled_85pct": 2,
+          "n_ref_tx": 69,
+          "sens": 2.9,
+          "prec": 37.5,
+          "f1": 5.38,
+          "chimera_pct": 0.0,
+          "redundancy": 4.0,
+          "exact_count": 0
+        },
+        "base_wall_runs": [
+          6.136,
+          5.829,
+          6.142
+        ],
+        "head_wall_runs": [
+          6.158,
+          6.122,
+          6.457
+        ],
+        "base_rss_runs": [
+          347.3,
+          352.9,
+          367.2
+        ],
+        "head_rss_runs": [
+          351.2,
+          366.6,
+          368.4
+        ]
+      },
+      "real_minion_50k_prefix_SRR12961088": {
+        "v082": {
+          "n_contigs": 9,
+          "ref_tx_recalled_85pct": 4,
+          "n_ref_tx": 69,
+          "sens": 5.8,
+          "prec": 55.56,
+          "f1": 10.5,
+          "chimera_pct": 0.0,
+          "redundancy": 2.25,
+          "exact_count": 1
+        },
+        "v083": {
+          "n_contigs": 8,
+          "ref_tx_recalled_85pct": 4,
+          "n_ref_tx": 69,
+          "sens": 5.8,
+          "prec": 62.5,
+          "f1": 10.61,
+          "chimera_pct": 0.0,
+          "redundancy": 2.0,
+          "exact_count": 1
+        },
+        "base_wall_runs": [
+          10.867,
+          11.027,
+          10.757
+        ],
+        "head_wall_runs": [
+          11.548,
+          10.522,
+          11.266
+        ],
+        "base_rss_runs": [
+          539.7,
+          536.2,
+          539.8
+        ],
+        "head_rss_runs": [
+          537.1,
+          536.5,
+          539.2
+        ]
+      },
+      "real_minion_100k_prefix_SRR12961088": {
+        "v082": {
+          "n_contigs": 11,
+          "ref_tx_recalled_85pct": 4,
+          "n_ref_tx": 69,
+          "sens": 5.8,
+          "prec": 45.45,
+          "f1": 10.28,
+          "chimera_pct": 9.09,
+          "redundancy": 2.75,
+          "exact_count": 0
+        },
+        "v083": {
+          "n_contigs": 7,
+          "ref_tx_recalled_85pct": 4,
+          "n_ref_tx": 69,
+          "sens": 5.8,
+          "prec": 57.14,
+          "f1": 10.53,
+          "chimera_pct": 14.29,
+          "redundancy": 1.75,
+          "exact_count": 0
+        },
+        "base_wall_runs": [
+          20.796,
+          21.502,
+          20.437
+        ],
+        "head_wall_runs": [
+          21.832,
+          19.673,
+          19.487
+        ],
+        "base_rss_runs": [
+          892.2,
+          888.9,
+          899.4
+        ],
+        "head_rss_runs": [
+          889.1,
+          893.1,
+          893.1
+        ]
+      },
+      "real_minion_200k_prefix_SRR12961088": {
+        "v082": {
+          "n_contigs": 26,
+          "ref_tx_recalled_85pct": 7,
+          "n_ref_tx": 69,
+          "sens": 10.14,
+          "prec": 19.23,
+          "f1": 13.28,
+          "chimera_pct": 0.0,
+          "redundancy": 3.71,
+          "exact_count": 0
+        },
+        "v083": {
+          "n_contigs": 20,
+          "ref_tx_recalled_85pct": 7,
+          "n_ref_tx": 69,
+          "sens": 10.14,
+          "prec": 25.0,
+          "f1": 14.43,
+          "chimera_pct": 0.0,
+          "redundancy": 2.86,
+          "exact_count": 0
+        },
+        "base_wall_runs": [
+          33.995,
+          38.744,
+          39.845
+        ],
+        "head_wall_runs": [
+          35.521,
+          39.128,
+          38.244
+        ],
+        "base_rss_runs": [
+          1579.5,
+          1569.7,
+          1577.8
+        ],
+        "head_rss_runs": [
+          1570.9,
+          1567.7,
+          1556.9
+        ]
+      },
+      "real_minion_400k_prefix_SRR12961088": {
+        "v082": {
+          "n_contigs": 157,
+          "ref_tx_recalled_85pct": 13,
+          "n_ref_tx": 69,
+          "sens": 18.84,
+          "prec": 10.19,
+          "f1": 13.23,
+          "chimera_pct": 3.18,
+          "redundancy": 12.08,
+          "exact_count": 1
+        },
+        "v083": {
+          "n_contigs": 118,
+          "ref_tx_recalled_85pct": 13,
+          "n_ref_tx": 69,
+          "sens": 18.84,
+          "prec": 14.41,
+          "f1": 16.33,
+          "chimera_pct": 3.39,
+          "redundancy": 9.08,
+          "exact_count": 1
+        },
+        "base_wall_runs": [
+          76.658,
+          84.242,
+          82.545
+        ],
+        "head_wall_runs": [
+          82.597,
+          82.542,
+          84.245
+        ],
+        "base_rss_runs": [
+          2946.2,
+          2926.5,
+          2956.6
+        ],
+        "head_rss_runs": [
+          2983.6,
+          2905.5,
+          2930.8
+        ]
+      },
+      "real_minion_full_838k_SRR12961088": {
+        "v082": {
+          "n_contigs": 238,
+          "ref_tx_recalled_85pct": 32,
+          "n_ref_tx": 69,
+          "sens": 46.38,
+          "prec": 16.81,
+          "f1": 24.67,
+          "chimera_pct": 0.0,
+          "redundancy": 7.44,
+          "exact_count": 0
+        },
+        "v083": {
+          "n_contigs": 195,
+          "ref_tx_recalled_85pct": 32,
+          "n_ref_tx": 69,
+          "sens": 46.38,
+          "prec": 16.92,
+          "f1": 24.8,
+          "chimera_pct": 0.0,
+          "redundancy": 6.09,
+          "exact_count": 0
+        },
+        "base_wall_runs": [
+          171.322,
+          156.089,
+          169.158
+        ],
+        "head_wall_runs": [
+          164.294,
+          170.789,
+          166.743
+        ],
+        "base_rss_runs": [
+          5814.3,
+          5738.3,
+          5812.0
+        ],
+        "head_rss_runs": [
+          5760.9,
+          5809.7,
+          5738.8
+        ]
+      }
+    },
+    "wtc11_drna": {
+      "v082": {
+        "f1": 0.755,
+        "sensitivity": 0.3818,
+        "precision": 33.4913,
+        "isoform_exact_count": 320,
+        "n_pred_contigs": 1899,
+        "chimera_rate": 0.3686
+      },
+      "v083": {
+        "f1": 0.7458,
+        "sensitivity": 0.3771,
+        "precision": 33.7583,
+        "isoform_exact_count": 316,
+        "n_pred_contigs": 1804,
+        "chimera_rate": 0.388
+      },
+      "rc_diffs": 0,
+      "base_wall_runs": [
+        26.181,
+        23.944,
+        25.771
+      ],
+      "head_wall_runs": [
+        22.861,
+        24.158,
+        25.242
+      ],
+      "base_rss_runs": [
+        1671.3,
+        1680.9,
+        1692.5
+      ],
+      "head_rss_runs": [
+        1681.1,
+        1685.8,
+        1670.5
+      ]
+    },
+    "rc_symmetry": {
+      "MinION_50K": 0,
+      "MinION_838K": 0
+    },
+    "parity": {
+      "minion_50k_1_4_8_byte_exact": true,
+      "ref_pombe_byte_exact_to_v082": true
+    },
+    "short_and_mxe": {
+      "short_ip_30": {
+        "v082": 60,
+        "v083": 60
+      },
+      "mxe_20g_40tx": {
+        "v082": 20,
+        "v083": 40
       }
     }
   }

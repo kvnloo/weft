@@ -3408,3 +3408,87 @@ def test_v082_ref_sq_reversal_and_empty_decoy_invariance():
         t_rev = {(t.chrom, t.strand, tuple(t.exons)) for t in assemble_reference(b_rev, os.path.join(td, "r.gtf"), ref_fasta=fa, threads=2)}
         t_dec = {(t.chrom, t.strand, tuple(t.exons)) for t in assemble_reference(b_dec, os.path.join(td, "d.gtf"), ref_fasta=fa, threads=2)}
         assert len(t_fwd) == 2 and t_fwd == t_rev == t_dec, f"SQ/decoy mismatch: {t_fwd} vs {t_rev} vs {t_dec}"
+
+
+def test_v083_short_internal_promoter_isoforms_preserved():
+    """Short internal-promoter isoforms (80-bp unique first exon + 320-bp shared 3' tail) at 8 reads
+    beside a 40-read 1.5-kb major isoform must all be preserved (30/30)."""
+    rng = np.random.default_rng(8331)
+    mut = lambda s, e: "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < e else c for c in s)
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "short_ip.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for g in range(30):
+                maj = "".join(rng.choice(list("ACGT"), size=1500))
+                mnr = "".join(rng.choice(list("ACGT"), size=80)) + maj[-320:]
+                for _ in range(40): f.write(f"@m{rid}\n{mut(maj, 0.06)}\n+\n{'I'*1500}\n"); rid += 1
+                for _ in range(8):  f.write(f"@n{rid}\n{mut(mnr, 0.06)}\n+\n{'I'*400}\n"); rid += 1
+        r = assemble_denovo(fq, os.path.join(td, "short_ip.fa"), threads=4, stranded="unstranded")
+        assert r.n_transcripts == 60, f"Short internal-promoter isoforms absorbed: {r.n_transcripts} != 60"
+
+
+def test_v083_mutually_exclusive_exons_preserved():
+    """Derived inter-anchor gap bound preserves equal-length mutually exclusive exon isoforms (400-bp swap)."""
+    rng = np.random.default_rng(8332)
+    mut = lambda s, e: "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < e else c for c in s)
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "mxe.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for g in range(20):
+                pre = "".join(rng.choice(list("ACGT"), size=350))
+                suf = "".join(rng.choice(list("ACGT"), size=350))
+                ex1 = "".join(rng.choice(list("ACGT"), size=400))
+                ex2 = "".join(rng.choice(list("ACGT"), size=400))
+                for _ in range(40): f.write(f"@a{rid}\n{mut(pre + ex1 + suf, 0.03)}\n+\n{'I'*1100}\n"); rid += 1
+                for _ in range(8):  f.write(f"@b{rid}\n{mut(pre + ex2 + suf, 0.03)}\n+\n{'I'*1100}\n"); rid += 1
+        r = assemble_denovo(fq, os.path.join(td, "mxe.fa"), threads=4, stranded="unstranded")
+        assert r.n_transcripts >= 32, f"Mutually exclusive exons collapsed: {r.n_transcripts} < 32 (40 expected)"
+
+
+def test_v083_ubb_ubc_and_convergent_utr_preserved():
+    """Tandem-repeat UBB/UBC transcripts and convergent 3'-UTR isoforms are preserved."""
+    rng = np.random.default_rng(8333)
+    mut = lambda s, e: "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < e else c for c in s)
+    with tempfile.TemporaryDirectory() as td:
+        u = "".join(rng.choice(list("ACGT"), size=228))
+        utr5 = "".join(rng.choice(list("ACGT"), size=90))
+        utr3 = "".join(rng.choice(list("ACGT"), size=150))
+        fq_u = os.path.join(td, "ubb_ubc.fq")
+        with open(fq_u, "w") as f:
+            rid = 0
+            for _ in range(60): f.write(f"@tr{rid}\n{mut(u + u + utr3, 0.05)}\n+\n{'I'*606}\n"); rid += 1
+            for _ in range(15): f.write(f"@fl{rid}\n{mut(utr5 + u*3 + utr3, 0.05)}\n+\n{'I'*924}\n"); rid += 1
+            for _ in range(12): f.write(f"@uc{rid}\n{mut(utr5 + u*5 + utr3, 0.05)}\n+\n{'I'*1380}\n"); rid += 1
+        fa_u = os.path.join(td, "ubb_ubc.fa")
+        assemble_denovo(fq_u, fa_u, threads=4, stranded="unstranded")
+        lens = sorted(len(l.strip()) for l in open(fa_u) if not l.startswith(">") and l.strip())
+        assert any(L >= 850 for L in lens) and any(L >= 1300 for L in lens), f"UBB/UBC lost: {lens}"
+
+        fq_c = os.path.join(td, "conv_utr.fq")
+        with open(fq_c, "w") as f:
+            rid = 0
+            for g in range(10):
+                ga = "".join(rng.choice(list("ACGT"), size=800))
+                gb = "".join(rng.choice(list("ACGT"), size=800))
+                for _ in range(40): f.write(f"@a{rid}\n{mut(ga, 0.05)}\n+\n{'I'*800}\n"); rid += 1
+                for _ in range(40): f.write(f"@b{rid}\n{mut(gb, 0.05)}\n+\n{'I'*800}\n"); rid += 1
+                for _ in range(8):  f.write(f"@e{rid}\n{mut(ga + gb[:450], 0.05)}\n+\n{'I'*1250}\n"); rid += 1
+        rc = assemble_denovo(fq_c, os.path.join(td, "conv_utr.fa"), threads=4, stranded="unstranded")
+        assert rc.n_transcripts == 30, f"Convergent 3'-UTR dropped: {rc.n_transcripts} != 30"
+
+
+def test_v083_full_length_noisy_long_reads_route_lr():
+    """Full-length noisy 1.5-kb reads at 6% error route reliably to the long-read engine with full recall."""
+    rng = np.random.default_rng(8334)
+    mut = lambda s, e: "".join(rng.choice([b for b in "ACGT" if b != c]) if rng.random() < e else c for c in s)
+    txs = ["".join(rng.choice(list("ACGT"), size=1500)) for _ in range(40)]
+    with tempfile.TemporaryDirectory() as td:
+        fq = os.path.join(td, "fl_noisy6.fq")
+        with open(fq, "w") as f:
+            rid = 0
+            for t in txs:
+                for _ in range(25): f.write(f"@f{rid}\n{mut(t, 0.06)}\n+\n{'I'*1500}\n"); rid += 1
+        r = assemble_denovo(fq, os.path.join(td, "fl_noisy6.fa"), threads=4, stranded="unstranded")
+        assert r.k_used <= 13 and r.n_transcripts == 40, f"Full-length noisy LR failed: {r}"
