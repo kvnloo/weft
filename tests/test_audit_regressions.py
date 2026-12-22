@@ -4264,9 +4264,10 @@ def test_unstranded_se_kmer_engine_exact_rc_symmetry_across_shared_3p_element():
         assert ur == run(fq_r, "unstranded", threads=1), "1-thread vs 4-thread RC output differed"
 
 
-def test_unstranded_se_kmer_engine_antisense_shared_locus_preserves_per_transcript_strand():
-    """Two transcripts in one locus sharing an antisense element (A = a1+S+a2 at 10x, B = b1+rc(S)+b2 at 5x)
-    must both emit sense on forward input and rc(A)/rc(B) on RC input via per-path strand voting."""
+@pytest.mark.parametrize("n_short_shared", [0, 10])
+def test_unstranded_se_kmer_engine_antisense_shared_locus_preserves_per_transcript_strand(n_short_shared):
+    """Two transcripts in one locus sharing an antisense element (A = a1+S+a2 at 10x, B = b1+rc(S)+b2 at 5x,
+    with or without short reads strictly inside S) must both emit sense on forward input and rc(A)/rc(B) on RC input."""
     rng = np.random.default_rng(9502)
     rc_tbl = str.maketrans("ACGT", "TGCA")
     def rc(s): return s.translate(rc_tbl)[::-1]
@@ -4274,13 +4275,13 @@ def test_unstranded_se_kmer_engine_antisense_shared_locus_preserves_per_transcri
     a1, a2, b1, b2, shared = rand(200), rand(200), rand(200), rand(200), rand(80)
     tx_a = a1 + shared + a2
     tx_b = b1 + rc(shared) + b2
-    reads = [tx_a] * 10 + [tx_b] * 5
+    reads = [tx_a] * 10 + [tx_b] * 5 + [shared[10:70]] * n_short_shared
     with tempfile.TemporaryDirectory() as td:
         fq_f, fq_r = os.path.join(td, "f.fq"), os.path.join(td, "r.fq")
         with open(fq_f, "w") as ff, open(fq_r, "w") as fr:
             for i, s in enumerate(reads):
-                ff.write(f"@r{i}\n{s}\n+\n{"I" * len(s)}\n")
-                fr.write(f"@r{i}\n{rc(s)}\n+\n{"I" * len(s)}\n")
+                ff.write(f"@r{i}\n{s}\n+\n{'I' * len(s)}\n")
+                fr.write(f"@r{i}\n{rc(s)}\n+\n{'I' * len(s)}\n")
         def run(fq, threads=4):
             out = os.path.join(td, "o.fa")
             assemble_denovo(fq, out, threads=threads, stranded="unstranded")

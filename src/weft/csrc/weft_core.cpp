@@ -3626,24 +3626,48 @@ static DeNovoStats run_denovo_pipeline(
         if (!loc_meus[lid].empty()) sols[lid] = solve_locus_internal(loc_dags[lid], loc_meus[lid]);
     }
 
-    struct EmittedCand { int lid, tidx; std::string seq; double abund, dmdl; int n_unphased; int64_t strand_vote; };
+    struct EmittedCand { int lid, tidx; std::string seq; double abund, dmdl; int n_unphased; double strand_vote; };
     std::vector<EmittedCand> cands;
+    const size_t min_len = std::max<size_t>(100, static_cast<size_t>(2 * k));
+    std::vector<double> path_votes;
+    std::vector<size_t> matched;
     for (int lid = 0; lid < n_loci; ++lid) {
         const auto& s = sols[lid];
-        for (size_t i = 0; i < s.sequences.size(); ++i) {
-            const std::string& seq = s.sequences[i];
-            if (seq.size() < std::max<size_t>(100, static_cast<size_t>(2 * k))) continue;
-            int64_t sv = 0;
-            if (track_se_strand && i < s.paths.size() && !s.paths[i].empty()) {
-                const auto& fp = s.paths[i];
-                for (const auto& pv : loc_path_votes[lid]) {
-                    const auto& sp = pv.first;
-                    if (!sp.empty() && sp.size() <= fp.size()
+        const size_t n_sol = s.sequences.size();
+        path_votes.clear();
+        if (track_se_strand && n_sol > 0 && !loc_path_votes[lid].empty()) {
+            const size_t n_paths = std::min(n_sol, std::min(s.paths.size(), s.abundances.size()));
+            path_votes.assign(n_sol, 0.0);
+            for (const auto& pv : loc_path_votes[lid]) {
+                const auto& sp = pv.first;
+                if (sp.empty()) continue;
+                matched.clear();
+                double sum_ab = 0.0;
+                for (size_t j = 0; j < n_paths; ++j) {
+                    const auto& fp = s.paths[j];
+                    if (sp.size() <= fp.size()
                         && std::search(fp.begin(), fp.end(), sp.begin(), sp.end()) != fp.end()) {
-                        sv += pv.second;
+                        matched.push_back(j);
+                        sum_ab += std::max(0.0, s.abundances[j]);
                     }
                 }
+                if (matched.empty()) continue;
+                const double vote = static_cast<double>(pv.second);
+                if (matched.size() == 1) {
+                    path_votes[matched[0]] += vote;
+                } else if (sum_ab > 0.0) {
+                    for (size_t j : matched)
+                        path_votes[j] += vote * (std::max(0.0, s.abundances[j]) / sum_ab);
+                } else {
+                    const double share = vote / static_cast<double>(matched.size());
+                    for (size_t j : matched) path_votes[j] += share;
+                }
             }
+        }
+        for (size_t i = 0; i < n_sol; ++i) {
+            const std::string& seq = s.sequences[i];
+            if (seq.size() < min_len) continue;
+            const double sv = (i < path_votes.size()) ? path_votes[i] : 0.0;
             cands.push_back({lid, static_cast<int>(i + 1), seq, s.abundances[i], s.delta_mdl, static_cast<int>(s.unphased_bridges.size()), sv});
         }
     }
@@ -3692,7 +3716,7 @@ static DeNovoStats run_denovo_pipeline(
             << " abund=" << c.abund
             << " delta_mdl=" << c.dmdl
             << " unphased_bridges=" << c.n_unphased
-            << "\n" << (c.strand_vote < 0 ? revcomp_str(seq) : seq) << "\n";
+            << "\n" << (c.strand_vote < 0.0 ? revcomp_str(seq) : seq) << "\n";
     }
     stats.n_transcripts = tx_id;
     log_stage("Pass 6 solve & write", static_cast<uint64_t>(tx_id));
