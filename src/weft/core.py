@@ -1,6 +1,6 @@
 """WEFT Unified Mathematical Core (C++20/OpenMP native engine + exact Python reference)."""
 from __future__ import annotations
-from collections import defaultdict, deque
+from collections import defaultdict
 import ctypes
 from dataclasses import dataclass, field
 import glob
@@ -40,7 +40,6 @@ class SegmentDAG:
     alpha_fwer: float = 0.01
     k_overlap: int = 0
     node_seqs: Optional[List[str]] = None
-    node_coords: Optional[List[Tuple[int, int]]] = None
 
     def path_branch_bits(self, path: Tuple[int, ...]) -> float:
         if not path:
@@ -319,34 +318,6 @@ def _meu_compatible(m: MEU, path: Tuple[int, ...]) -> bool:
     return i2 >= i1
 
 
-def _path_Z(path: Tuple[int, ...], lengths: np.ndarray, gamma: float) -> float:
-    if gamma <= 1e-9:
-        return float(sum(lengths[v] for v in path))
-    d3 = 0.0
-    z = 0.0
-    for v in reversed(path):
-        lv = float(lengths[v])
-        z += math.exp(-gamma * d3) * (1.0 - math.exp(-gamma * lv)) / gamma
-        d3 += lv
-    return max(z, 1.0)
-
-
-def _subpath_kernel_unnorm(
-    m: MEU,
-    path: Tuple[int, ...],
-    lengths: np.ndarray,
-    gamma: float,
-    ref_span_bp: float,
-) -> float:
-    if not _meu_compatible(m, path):
-        return 0.0
-    last_node = m.mate_path[-1] if m.mate_path else m.path[-1]
-    idx = path.index(last_node)
-    d3 = float(sum(lengths[v] for v in path[idx + 1:]))
-    sl = float(lengths[m.path[0]]) if len(m.path) == 1 else min(ref_span_bp, float(lengths[m.path[0]]) + float(lengths[m.path[-1]]))
-    return sl * math.exp(-gamma * d3) if gamma > 1e-9 else sl
-
-
 def _solve_locus_cpp_validated(dag: SegmentDAG, meus: List[MEU]) -> LocusSolution:
     lib = _load_c_lib()
     if lib is None:
@@ -581,10 +552,6 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
         return LocusSolution([], [], delta_mdl=d_mdl, gamma_3p=gamma)
     if not has_splice and dag.bg_density_per_bp > 0 and (W_total / max(dag.locus_len_bp, 1.0)) <= dag.bg_density_per_bp * 2.0:
         return LocusSolution([], [], gamma_3p=gamma)
-
-    # Data-driven effective span length (Python reference matching C++)
-    obs_bps = sorted(float(sum(dag.lengths[v] for v in m.path)) for m in classes if sum(dag.lengths[v] for v in m.path) > 0.0)
-    ref_span_bp = max(50.0, min(500.0, obs_bps[len(obs_bps) // 2])) if obs_bps else 150.0
 
     # Normalized full-space lam0 (sum_i lam0[i] <= 1.0!)
     lam0 = np.zeros(M, dtype=float)
@@ -1062,7 +1029,7 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
     # 2-opt bridge swap polishing (locally bridged: pairing-distinguishing observed MEU OR PE-channel insert bound)
     if 2 <= len(active_paths) <= 32:
         has_pe_loc = any(m.mate_path is not None and len(m.mate_path) > 0 for m in classes)
-        max_pe_ins_bp = max((float(fl) for fl, w in frag_bins if w > 0.0), default=0.0) if has_pe_loc else 0.0
+        max_pe_ins_bp = max((float(fl) for fl, w in bins_inf if w > 0.0), default=0.0) if has_pe_loc else 0.0
         swapped = True
         sw_pass = 0
         while swapped and sw_pass < 32:

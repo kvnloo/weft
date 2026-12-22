@@ -3817,3 +3817,184 @@ def test_v091_ont_noisy_junction_null_and_clean_flank_separation():
             ch_s = {tuple((tx.exons[i][1], tx.exons[i+1][0] - 1) for i in range(len(tx.exons)-1)) for tx in tx_s if len(tx.exons) >= 2}
             assert ((1000, 1500),) in ch_s and ((1000, 1700),) in ch_s, f"Missing clean minor isoform (eqx={use_eqx}): {ch_s}"
             assert ((1000, 1620),) not in ch_s, f"Indel-flanked shifted artifact leaked (eqx={use_eqx}): {ch_s}"
+
+
+def test_v092_python_pe_2opt_parity_and_no_nameerror():
+    import random
+    import numpy as np
+    from weft.core import MEU, SegmentDAG, solve_locus
+
+    rng = random.Random(2026092)
+    for _ in range(25):
+        lens = np.array([200.0, 180.0, 220.0, 160.0, 240.0])
+        edges = {0: [1, 2], 1: [3], 2: [3], 3: [4], 4: []}
+        in_edges = {0: [], 1: [0], 2: [0], 3: [1, 2], 4: [3]}
+        w1 = float(rng.randint(15, 40))
+        w2 = float(rng.randint(15, 40))
+        meus = [
+            MEU(path=(0, 1), mate_path=(3, 4), weight=w1),
+            MEU(path=(0, 2), mate_path=(3, 4), weight=w2),
+            MEU(path=(0, 1, 3), weight=w1 * 0.5),
+            MEU(path=(0, 2, 3), weight=w2 * 0.5),
+            MEU(path=(3, 4), weight=(w1 + w2) * 0.5),
+        ]
+        nc = np.array([w1 + w2, w1 * 1.5, w2 * 1.5, (w1 + w2) * 1.5, (w1 + w2) * 1.5])
+        dag = SegmentDAG(
+            n_nodes=5, lengths=lens, edges=edges, in_edges=in_edges,
+            start_nodes={0}, end_nodes={4}, node_counts=nc, locus_len_bp=1000.0,
+        )
+        s_py = solve_locus(dag, meus, backend="python")
+        s_cp = solve_locus(dag, meus, backend="cpp")
+        assert sorted(s_py.paths) == sorted(s_cp.paths)
+        assert len(s_py.paths) == 2
+        m_py = dict(zip(s_py.paths, s_py.abundances))
+        m_cp = dict(zip(s_cp.paths, s_cp.abundances))
+        for k in m_py:
+            assert abs(m_py[k] - m_cp[k]) < 1e-6
+
+
+def test_v092_leading_n_bam_sorted_and_gtf_header_version(tmp_path):
+    import pysam
+    import weft
+
+    fa = tmp_path / "ref.fa"
+    fa.write_text(">chr1\n" + "ACGT" * 5000 + "\n")
+    bam1 = tmp_path / "lead_n.bam"
+    bam2 = tmp_path / "lead_n2.bam"
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 20000}]}
+
+    def mk_read(qn, pos, cig, seq_len):
+        a = pysam.AlignedSegment()
+        a.query_name = qn
+        a.query_sequence = "A" * seq_len
+        a.flag = 0
+        a.reference_id = 0
+        a.reference_start = pos
+        a.mapping_quality = 60
+        a.cigar = cig
+        a.query_qualities = pysam.qualitystring_to_array("I" * seq_len)
+        return a
+
+    with pysam.AlignmentFile(bam1, "wb", header=hdr) as out:
+        out.write(mk_read("r_lead100", 1000, ((3, 100), (0, 100)), 100))
+        out.write(mk_read("r_lead10k", 1000, ((3, 10000), (0, 100)), 100))
+        for i in range(15):
+            out.write(mk_read(f"r_sp_{i}", 1050, ((0, 150), (3, 100), (0, 150)), 300))
+    with pysam.AlignmentFile(bam2, "wb", header=hdr) as out:
+        for i in range(10):
+            out.write(mk_read(f"r2_sp_{i}", 1050, ((0, 150), (3, 100), (0, 150)), 300))
+
+    gtf1 = tmp_path / "out1.gtf"
+    txs1 = weft.assemble_reference([str(bam1)], str(gtf1), ref_fasta=str(fa), threads=2)
+    assert len(txs1) >= 1
+    first_line = gtf1.read_text().splitlines()[0]
+    assert first_line == f"# WEFT v{weft.__version__} reference-guided isoform assembly"
+
+    gtf2 = tmp_path / "out_multi.gtf"
+    txs2 = weft.assemble_reference([str(bam1), str(bam2)], str(gtf2), ref_fasta=str(fa), threads=2)
+    assert len(txs2) >= 1
+    # Verify raw C++ API returns rc == 0 on sorted leading-N BAM and still returns -8 on truly unsorted BAM!
+    import ctypes
+    from weft.core import _load_c_lib
+    lib = _load_c_lib()
+    n_out = ctypes.c_int(0)
+    b1_arr = (ctypes.c_char_p * 1)(str(bam1).encode())
+    rc_ok = lib.weft_ref_assemble_c(1, b1_arr, str(tmp_path / 'raw_ok.gtf').encode(), str(fa).encode(), b'', 2, 0, 0, b'UB', b'CB', b'', b'', ctypes.byref(n_out))
+    assert rc_ok == 0
+    bam_bad = tmp_path / 'unsorted.bam'
+    with pysam.AlignmentFile(bam_bad, 'wb', header=hdr) as out:
+        out.write(mk_read('r_hi', 2000, ((0, 100),), 100))
+        out.write(mk_read('r_lo', 1000, ((0, 100),), 100))
+    bb_arr = (ctypes.c_char_p * 1)(str(bam_bad).encode())
+    rc_bad = lib.weft_ref_assemble_c(1, bb_arr, str(tmp_path / 'raw_bad.gtf').encode(), str(fa).encode(), b'', 2, 0, 0, b'UB', b'CB', b'', b'', ctypes.byref(n_out))
+    assert rc_bad == -8
+
+
+def test_v092_ultrashort_introns_and_touching_same_strand_genes(tmp_path):
+    import pysam
+    import weft
+
+    seq = ["A"] * 6000
+    seq[1200], seq[1201], seq[1214], seq[1215] = "G", "T", "A", "G"
+    seq[1700], seq[1701], seq[1758], seq[1759] = "G", "T", "A", "G"
+    fa = tmp_path / "compact.fa"
+    fa.write_text(">chrC\n" + "".join(seq) + "\n")
+    bam = tmp_path / "compact.bam"
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrC", "LN": 6000}]}
+    with pysam.AlignmentFile(bam, "wb", header=hdr) as out:
+        for i in range(20):
+            a = pysam.AlignedSegment()
+            a.query_name = f"g1_{i}"; a.query_sequence = "".join(seq[1000:1200] + seq[1216:1500])
+            a.flag = 0; a.reference_id = 0; a.reference_start = 1000; a.mapping_quality = 60
+            a.cigar = ((0, 200), (3, 16), (0, 284))
+            a.query_qualities = pysam.qualitystring_to_array("I" * 484)
+            a.set_tag("XS", "+")
+            out.write(a)
+        for i in range(20):
+            a = pysam.AlignedSegment()
+            a.query_name = f"g2_{i}"; a.query_sequence = "".join(seq[1500:1700] + seq[1760:2000])
+            a.flag = 0; a.reference_id = 0; a.reference_start = 1500; a.mapping_quality = 60
+            a.cigar = ((0, 200), (3, 60), (0, 240))
+            a.query_qualities = pysam.qualitystring_to_array("I" * 440)
+            a.set_tag("XS", "+")
+            out.write(a)
+
+    og = tmp_path / "out.gtf"
+    txs = weft.assemble_reference([str(bam)], str(og), ref_fasta=str(fa), threads=2)
+    chains = [tuple((tx.exons[i][1] + 1, tx.exons[i + 1][0] - 1) for i in range(len(tx.exons) - 1)) for tx in txs]
+    assert ((1201, 1216),) in chains, f"Missing 16-bp intron transcript: {chains}"
+    assert ((1701, 1760),) in chains, f"Touching gene fused instead of separated: {chains}"
+    assert ((1201, 1216), (1701, 1760)) not in chains
+
+
+def test_v092_mixed_spliced_unspliced_19bp_intron_and_dense_gap_speed(tmp_path):
+    """Introns < 20 bp must preserve the unspliced isoform when mixed with unspliced reads, and dense gaps stay O(R log R)."""
+    import time
+    import pysam
+    import weft
+
+    seq = ["A"] * 6000
+    seq[1500:1502] = list("GT")
+    seq[1517:1519] = list("AG")  # 19-bp intron [1500, 1519)
+    fa = tmp_path / "mix19.fa"
+    fa.write_text(">chrM\n" + "".join(seq) + "\n")
+    bam = tmp_path / "mix19.bam"
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrM", "LN": 6000}]}
+    with pysam.AlignmentFile(bam, "wb", header=hdr) as out:
+        for i in range(4):
+            a = pysam.AlignedSegment()
+            a.query_name = f"sp_{i}"; a.query_sequence = "A" * 981
+            a.flag = 0; a.reference_id = 0; a.reference_start = 1000; a.mapping_quality = 60
+            a.cigar = ((0, 500), (3, 19), (0, 481))
+            a.query_qualities = pysam.qualitystring_to_array("I" * 981); a.set_tag("XS", "+")
+            out.write(a)
+        for i in range(396):
+            a = pysam.AlignedSegment()
+            a.query_name = f"un_{i}"; a.query_sequence = "A" * 1000
+            a.flag = 0; a.reference_id = 0; a.reference_start = 1000; a.mapping_quality = 60
+            a.cigar = ((0, 1000),)
+            a.query_qualities = pysam.qualitystring_to_array("I" * 1000); a.set_tag("XS", "+")
+            out.write(a)
+
+    og = tmp_path / "mix19.gtf"
+    txs = weft.assemble_reference([str(bam)], str(og), ref_fasta=str(fa), threads=2)
+    unspliced = [t for t in txs if len(t.exons) == 1]
+    spliced = [t for t in txs if len(t.exons) == 2]
+    assert len(unspliced) >= 1 and unspliced[0].abundance > 300.0, f"Unspliced isoform lost: {txs}"
+    assert len(spliced) >= 1 and spliced[0].abundance < 20.0, f"Spliced isoform stole unspliced reads: {txs}"
+
+    # O(R log R) guard: 10,000 reads tiled 3 bp apart (1,000+ tight gaps) must finish well under 3s
+    bam_d = tmp_path / "dense3.bam"
+    hdr_d = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrD", "LN": 2000000}]}
+    with pysam.AlignmentFile(bam_d, "wb", header=hdr_d) as out:
+        for i in range(10000):
+            pos = 100 + i * 53
+            a = pysam.AlignedSegment()
+            a.query_name = f"d_{i}"; a.query_sequence = "A" * 50
+            a.flag = 0; a.reference_id = 0; a.reference_start = pos; a.mapping_quality = 60
+            a.cigar = ((0, 50),)
+            a.query_qualities = pysam.qualitystring_to_array("I" * 50)
+            out.write(a)
+    t0 = time.monotonic()
+    weft.assemble_reference([str(bam_d)], str(tmp_path / "dense3.gtf"), threads=2)
+    assert (time.monotonic() - t0) < 3.0

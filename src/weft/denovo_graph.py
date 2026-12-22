@@ -76,12 +76,6 @@ def assemble_denovo(
         raise FileNotFoundError("Failed to open one or more input FASTQ/FASTA files.")
     if rc == -3:
         raise ValueError("Paired-end R1 and R2 files contain different numbers of reads.")
-    if rc == -7:
-        raise ValueError(
-            f"De novo assembly requires short reads or high-accuracy long reads (<=5% error); "
-            f"detected noisy long reads (estimated per-base error {out_eps.value*100:.1f}%). "
-            f"Use reference-guided mode (`weft assemble --bam ...`) for noisy ONT/direct RNA reads."
-        )
     if rc != 0:
         raise RuntimeError(f"weft_denovo_assemble_c failed with status {rc}")
 

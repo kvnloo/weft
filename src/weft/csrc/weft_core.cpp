@@ -159,23 +159,6 @@ static inline bool meu_compatible(const MEU& m, const std::vector<int>& full) {
     return true;
 }
 
-static inline double effective_path_length_3p(
-    const std::vector<int>& path,
-    const std::vector<double>& lengths,
-    double gamma
-) {
-    double d3 = 0.0, z = 0.0;
-    for (int i = static_cast<int>(path.size()) - 1; i >= 0; --i) {
-        double lv = lengths[path[i]];
-        if (gamma > 1e-9) {
-            z += std::exp(-gamma * d3) * (1.0 - std::exp(-gamma * lv)) / gamma;
-        } else {
-            z += lv;
-        }
-        d3 += lv;
-    }
-    return std::max(z, 1.0);
-}
 
 static inline double exp_interval_mass(double lo, double hi, double L_rem, double gamma) {
     if (hi <= lo) return 0.0;
@@ -202,7 +185,6 @@ static inline void build_path_cutpoints(
     c_cut.resize(K + 1);
     d_cut.resize(K + 1);
     S[0] = 0.0;
-    (void)k_overlap;
     for (size_t j = 0; j < K; ++j) S[j + 1] = S[j] + lengths[path[j]];
     double Lp = S[K];
     c_cut[0] = 0.0; c_cut[K] = Lp;
@@ -684,19 +666,12 @@ struct VecHash {
     }
 };
 
-struct DPStateVal {
-    double score = -1e18;
-    double n_val = 0.0;
-    double z_val = 0.0;
-    std::vector<int> path;
-};
 
 // Flat Integer-Array Prefix-Trie / Aho-Corasick Subpath Automaton (ZERO heap allocations in DP inner loop!)
 struct SubpathAutomaton {
     int n_nodes = 0;
     int n_states = 0;
     std::vector<int> state_node;                      // DAG node u associated with automaton state s
-    std::vector<int> state_prev_node;                 // predecessor DAG node (-1 if depth 1) for O(1) forbidden_triple check
     std::vector<int> root_state;                      // single-node state ID for each DAG node u
     std::vector<std::vector<int>> states_at_node;     // list of automaton states at DAG node u
     std::vector<std::vector<std::pair<int, int>>> transitions;  // state s -> [(v, next_state)]
@@ -714,7 +689,7 @@ struct SubpathAutomaton {
         root_state.assign(n_nodes, -1);
         states_at_node.assign(n_nodes, {});
 
-        // Collect all unique observed subpath suffixes (capped at length 6 for bounded O(|E|) automaton size!)
+        // Collect all unique observed subpath suffixes (capped at length 12 for bounded O(|E|) automaton size!)
         // Every state represents a tracked suffix tuple ending at DAG node u.
         std::unordered_map<std::vector<int>, int, VecHash> tuple_to_id;
         std::vector<std::vector<int>> id_to_tuple;
@@ -727,7 +702,6 @@ struct SubpathAutomaton {
             id_to_tuple.push_back(tup);
             int u = tup.back();
             state_node.push_back(u);
-            state_prev_node.push_back(tup.size() >= 2 ? tup[tup.size() - 2] : -1);
             states_at_node[u].push_back(sid);
             return sid;
         };
@@ -2181,10 +2155,6 @@ static inline int base_to_2bit(char c) {
     }
 }
 
-static inline char bit2_to_base(int b) {
-    static constexpr char lut[4] = {'A', 'C', 'G', 'T'};
-    return lut[b & 3];
-}
 
 static inline uint64_t splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
@@ -2193,14 +2163,6 @@ static inline uint64_t splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-static inline std::string decode_kmer(uint64_t key, int k) {
-    std::string s(k, 'A');
-    for (int i = k - 1; i >= 0; --i) {
-        s[i] = bit2_to_base(static_cast<int>(key & 3ULL));
-        key >>= 2;
-    }
-    return s;
-}
 
 static inline std::string revcomp_str(const std::string& s) {
     std::string out(s.size(), 'N');

@@ -1,9 +1,15 @@
 """Build WEFT's native C++20/OpenMP platform-tagged extension module (`weft._weft_core`)."""
 from __future__ import annotations
+import pathlib
+import re
 import sys
 from setuptools import Extension, setup
 
-extra_compile_args = ["-O3", "-std=c++20", "-DWEFT_PYTHON_EXTENSION"]
+_init_txt = (pathlib.Path(__file__).parent / "src" / "weft" / "__init__.py").read_text(encoding="utf-8")
+_m = re.search(r'__version__\s*=\s*"([^"]+)"', _init_txt)
+_ver = _m.group(1) if _m else "0.0.0"
+
+extra_compile_args = ["-O3", "-std=c++20", "-DWEFT_PYTHON_EXTENSION", f'-DWEFT_VERSION_STR="{_ver}"']
 extra_link_args = []
 if sys.platform != "darwin":
     extra_compile_args.append("-fopenmp")

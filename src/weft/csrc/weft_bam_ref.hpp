@@ -1,5 +1,5 @@
 #pragma once
-// WEFT v0.5.0: Streaming Native C++20/OpenMP Direct BGZF/BAM Reference-Guided Assembler
+// WEFT: Streaming Native C++20/OpenMP Direct BGZF/BAM Reference-Guided Assembler
 // - O(1)-RAM Pass-1 global library calibration (strandedness, library-wide splice-motif spectrum,
 //   per-chromosome 1-kb unspliced coverage bins for local flanking background, read-length model)
 // - On-demand .fai indexed FASTA reader (one chromosome at a time, zero full-genome RAM)
@@ -54,6 +54,7 @@ struct BamReadRec {
     float err_rate = 0.005f;
     uint64_t qname_hash = 0;
     uint32_t cell_id = 0;     // 0 = untagged; >0 = interned CB id
+    int32_t bam_pos = 0;      // raw 0-based BAM alignment start (monotonic even with leading N ops)
     uint64_t umi_bits = 0;    // 2-bit packed UMI (up to 32 bp)
     uint8_t umi_len = 0;      // 0 = no UB tag
     uint8_t bam_idx = 0;      // input BAM index (multi-channel hybrid separation)
@@ -224,17 +225,6 @@ static inline bool get_dinuc_motif_code(
     return true;
 }
 
-static inline bool gz_read_exact(gzFile fp, void* dst, size_t n) {
-    uint8_t* p = static_cast<uint8_t*>(dst);
-    size_t got = 0;
-    while (got < n) {
-        unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(n - got, 1u << 28));
-        int r = gzread(fp, p + got, chunk);
-        if (r <= 0) return false;
-        got += static_cast<size_t>(r);
-    }
-    return true;
-}
 
 // Streaming BGZF/BAM record reader (1 alignment at a time; supports CG long-CIGAR, MAPQ, NH, XS/ts, CB/UB, pnext)
 class StreamingBamReader {
@@ -648,7 +638,7 @@ public:
                 } else if (op == 1) {
                     aln_bp += len;
                 } else if (op == 3) {
-                    if (len >= 20) {
+                    if (len >= 1) {
                         auto check_adj_ind = [&]() -> uint8_t {
                             bool has_adj = false;
                             int32_t ls = 0;
@@ -689,6 +679,7 @@ public:
             if (rec.exons.empty()) continue;
 
             rec.ref_id = local_to_global[l_ref_id];
+            rec.bam_pos = pos;
             rec.next_ref_id = (l_next_ref >= 0 && static_cast<size_t>(l_next_ref) < local_to_global.size()) ? local_to_global[l_next_ref] : -1;
             rec.next_pos = l_next_pos;
             rec.start = rec.exons.front().first;
@@ -726,9 +717,7 @@ struct LibraryCalibration {
     double phi_lib = 0.05;
     double ret_intron_null = 0.05;
     double med_read_len_bp = 150.0;
-    double p90_read_len_bp = 150.0;
     double med_long_read_len_bp = 0.0;
-    bool has_long_reads = false;
     std::unordered_map<std::string, double> global_motif_cnts;
     double global_motif_tot = 0.0;
     std::unordered_set<std::string> global_canon_motifs;
@@ -872,21 +861,19 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         }
     }
     if (cov_ev.empty()) return {};
-    std::sort(cov_ev.begin(), cov_ev.end());
+    std::sort(cov_ev.begin(), cov_ev.end()); // closing (-1) sorts before opening (+1) at equal coordinate
 
     std::vector<std::pair<int32_t, int32_t>> islands;
     int depth = 0, cur_s = -1;
     for (size_t i = 0; i < cov_ev.size(); ) {
         int32_t pos = cov_ev[i].first;
-        while (i < cov_ev.size() && cov_ev[i].first == pos) { depth += cov_ev[i].second; ++i; }
-        if (depth >= 1 && cur_s < 0) cur_s = pos;
-        else if (depth < 1 && cur_s >= 0) {
-            if (pos > cur_s) {
-                if (!islands.empty() && cur_s - islands.back().second <= 5) islands.back().second = pos;
-                else islands.push_back({cur_s, pos});
-            }
+        while (i < cov_ev.size() && cov_ev[i].first == pos && cov_ev[i].second < 0) { depth += cov_ev[i].second; ++i; }
+        if (depth < 1 && cur_s >= 0) {
+            if (pos > cur_s) islands.push_back({cur_s, pos});
             cur_s = -1;
         }
+        while (i < cov_ev.size() && cov_ev[i].first == pos) { depth += cov_ev[i].second; ++i; }
+        if (depth >= 1 && cur_s < 0) cur_s = pos;
     }
     if (islands.empty()) return {};
 
@@ -943,6 +930,27 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             }
         }
         std::sort(bridges.begin(), bridges.end());
+        struct BlkIdxRec { int32_t key; int32_t other; double w; };
+        bool blk_idx_built = false;
+        std::vector<BlkIdxRec> blk_by_end, blk_by_start;
+        auto ensure_blk_idx = [&]() {
+            if (blk_idx_built) return;
+            blk_idx_built = true;
+            size_t nb = 0;
+            for (const auto& cf : clean_reads) nb += cf.blocks.size();
+            blk_by_end.reserve(nb); blk_by_start.reserve(nb);
+            for (const auto& cf : clean_reads) {
+                for (const auto& bk : cf.blocks) {
+                    blk_by_end.push_back({bk.second, bk.first, cf.r_weight});
+                    blk_by_start.push_back({bk.first, bk.second, cf.r_weight});
+                }
+            }
+            auto cmp_blk = [](const BlkIdxRec& a, const BlkIdxRec& b) {
+                return (a.key != b.key) ? (a.key < b.key) : (a.other < b.other);
+            };
+            std::sort(blk_by_end.begin(), blk_by_end.end(), cmp_blk);
+            std::sort(blk_by_start.begin(), blk_by_start.end(), cmp_blk);
+        };
         std::vector<std::pair<int32_t, int32_t>> merged;
         merged.push_back(islands[0]);
         for (size_t idx = 1; idx < islands.size(); ++idx) {
@@ -955,15 +963,20 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                     // Monotonic Poisson zero-touch test under continuous-exon null (alpha = 0.01):
                     // Under uniform flanking depth d_min and block length r_flank, expected reads touching
                     // a gap-bp hole is lam_touch = d_min * (1 + gap / r_flank); merge iff P(0) >= 0.01.
+                    ensure_blk_idx();
                     double d_l = 0.0, d_r = 0.0, span_sum = 0.0, span_w = 0.0;
-                    for (const auto& cf : clean_reads) {
-                        for (const auto& bk : cf.blocks) {
-                            if (bk.first < prev_e && bk.second >= prev_e - 10 && bk.second <= prev_e + 2) {
-                                d_l += cf.r_weight; span_sum += cf.r_weight * static_cast<double>(bk.second - bk.first); span_w += cf.r_weight;
-                            }
-                            if (bk.first >= cur_a - 2 && bk.first <= cur_a + 10 && bk.second > cur_a) {
-                                d_r += cf.r_weight; span_sum += cf.r_weight * static_cast<double>(bk.second - bk.first); span_w += cf.r_weight;
-                            }
+                    auto it_l = std::lower_bound(blk_by_end.begin(), blk_by_end.end(), prev_e - 10,
+                        [](const BlkIdxRec& a, int32_t k) { return a.key < k; });
+                    for (; it_l != blk_by_end.end() && it_l->key <= prev_e + 2; ++it_l) {
+                        if (it_l->other < prev_e) {
+                            d_l += it_l->w; span_sum += it_l->w * static_cast<double>(it_l->key - it_l->other); span_w += it_l->w;
+                        }
+                    }
+                    auto it_r = std::lower_bound(blk_by_start.begin(), blk_by_start.end(), cur_a - 2,
+                        [](const BlkIdxRec& a, int32_t k) { return a.key < k; });
+                    for (; it_r != blk_by_start.end() && it_r->key <= cur_a + 10; ++it_r) {
+                        if (it_r->other > cur_a) {
+                            d_r += it_r->w; span_sum += it_r->w * static_cast<double>(it_r->other - it_r->key); span_w += it_r->w;
                         }
                     }
                     double d_min = std::min(d_l, d_r);
@@ -1072,7 +1085,7 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         }
         double skip_w = skip_w_vec[idx];
         if (skip_w > 0.0) {
-            if (ib - ia < 20) continue;
+            if (ib - ia < 1) continue;
             double cov_s = seg_full[idx];
             if (cov_s < 2.0) continue;
             double ret_null = cal.ret_intron_null;
@@ -1851,7 +1864,7 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
             int lim = std::min(cl.rad, 4);
             for (int ds = -lim; ds <= lim; ++ds) {
                 for (int de = -lim; de <= lim; ++de) {
-                    if (std::abs(ds) + std::abs(de) <= std::min(cl.rad, 5) && (cl.ae_ + de) - (cl.as_ + ds) >= 20)
+                    if (std::abs(ds) + std::abs(de) <= std::min(cl.rad, 5) && (cl.ae_ + de) - (cl.as_ + ds) >= 4)
                         cands.insert({cl.as_ + ds, cl.ae_ + de});
                 }
             }
@@ -2212,7 +2225,7 @@ static int run_ref_bam_pipeline(
                     if (kv.second < 2) continue;
                     int32_t is = kv.first.first, ie = kv.first.second;
                     int32_t ilen = ie - is;
-                    if (ilen < 20) continue;
+                    if (ilen < 1) continue;
                     auto it_hi = std::lower_bound(p1_ex_spans.begin(), p1_ex_spans.end(), std::make_pair(ie, int32_t(-1)));
                     double ov_bp = 0.0;
                     for (size_t idx = static_cast<size_t>(it_hi - p1_ex_spans.begin()); idx > 0; --idx) {
@@ -2236,10 +2249,10 @@ static int run_ref_bam_pipeline(
         };
 
         while (sr.next_read(rec, bam_l2g[bi], umi_tag, cb_tag, nullptr, nullptr)) {
-            if (rec.ref_id < prev_cid || (rec.ref_id == prev_cid && rec.start < prev_start)) {
+            if (rec.ref_id < prev_cid || (rec.ref_id == prev_cid && rec.bam_pos < prev_start)) {
                 any_bam_unsorted = true;
             }
-            if (rec.ref_id != prev_cid || rec.start > cur_bundle_e + 50) {
+            if (rec.ref_id != prev_cid || rec.bam_pos > cur_bundle_e + 50) {
                 if (cur_bundle_cnt >= 2) ++est_loci_cnt;
                 flush_p1_pre();
                 cur_bundle_e = rec.end;
@@ -2249,7 +2262,7 @@ static int run_ref_bam_pipeline(
                 if (cur_bundle_cnt < 2) ++cur_bundle_cnt;
             }
             prev_cid = rec.ref_id;
-            prev_start = rec.start;
+            prev_start = rec.bam_pos;
 
             int32_t abp = 0;
             for (const auto& ex : rec.exons) {
@@ -2258,7 +2271,7 @@ static int run_ref_bam_pipeline(
             }
             if (abp > 0) { p1_err_num += static_cast<double>(rec.err_rate) * static_cast<double>(abp); p1_err_den += static_cast<double>(abp); }
             for (const auto& iv : rec.introns)
-                if (iv.second - iv.first >= 20) ++p1_iv_sp[iv.coords()];
+                if (iv.second - iv.first >= 1) ++p1_iv_sp[iv.coords()];
             len_hist.add(abp);
             if (bi < n_bams_cap) {
                 se_len_hist[bi].add(abp);
@@ -2294,7 +2307,7 @@ static int run_ref_bam_pipeline(
                 {
                     auto& jm = sampled_juncs[rec.ref_id];
                     for (const auto& iv : rec.introns) {
-                        if (jm.size() < 50000) { jm[iv.coords()] += 1;  }
+                        jm[iv.coords()] += 1;
                     }
                 }
                 char st = rec.strand;
@@ -2352,8 +2365,6 @@ static int run_ref_bam_pipeline(
 
     if (len_hist.total > 0) {
         cal.med_read_len_bp = static_cast<double>(len_hist.quantile(0.5));
-        cal.p90_read_len_bp = static_cast<double>(len_hist.quantile(0.9));
-        cal.has_long_reads = (cal.p90_read_len_bp >= 250.0);
         int32_t lr_med = len_hist.quantile(0.5, 250);
         if (lr_med > 0) cal.med_long_read_len_bp = static_cast<double>(lr_med);
     }
@@ -2506,6 +2517,14 @@ static int run_ref_bam_pipeline(
         int& locus_ctr_ref
     ) {
         if (batch_reads.empty()) return;
+        bool need_start_sort = false;
+        for (size_t i = 1; i < batch_reads.size(); ++i) {
+            if (batch_reads[i].start < batch_reads[i - 1].start) { need_start_sort = true; break; }
+        }
+        if (need_start_sort) {
+            std::stable_sort(batch_reads.begin(), batch_reads.end(),
+                [](const BamReadRec& a, const BamReadRec& b) { return a.start < b.start; });
+        }
         const std::string& cname = ref_names[cid];
 
         std::unordered_map<uint64_t, char> q_strand;
@@ -2705,7 +2724,7 @@ static int run_ref_bam_pipeline(
                 cur_bundle_end = rec.end;
                 open_pe_end = pb;
                 n_closed_bundles = 0;
-            } else if (rec.start > cur_bundle_end + 50 && rec.start > open_pe_end) {
+            } else if (rec.bam_pos > cur_bundle_end + 50 && rec.bam_pos > open_pe_end) {
                 ++n_closed_bundles;
                 if (batch_reads.size() >= kBatchReadLimit || n_closed_bundles >= kBatchBundleLimit) {
                     solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
@@ -2741,7 +2760,7 @@ static int run_ref_bam_pipeline(
             return a.bi > b.bi;
         };
         std::priority_queue<HeapNode, std::vector<HeapNode>, decltype(cmp)> pq(cmp);
-        for (size_t bi = 0; bi < bam_paths.size(); ++bi) if (alive[bi]) pq.push({heads[bi].ref_id, heads[bi].start, bi});
+        for (size_t bi = 0; bi < bam_paths.size(); ++bi) if (alive[bi]) pq.push({heads[bi].ref_id, heads[bi].bam_pos, bi});
 
         int32_t active_cid = -1, cur_bundle_end = -1, open_pe_end = -1;
         std::string active_fa_seq;
@@ -2759,7 +2778,7 @@ static int run_ref_bam_pipeline(
                                               need_cells ? &cb_intern : nullptr,
                                               need_cells ? &cb_names : nullptr);
             if (readers[bi].err_code != 0) return readers[bi].err_code;
-            if (alive[bi]) pq.push({heads[bi].ref_id, heads[bi].start, bi});
+            if (alive[bi]) pq.push({heads[bi].ref_id, heads[bi].bam_pos, bi});
 
             int32_t pb = next_pe_bound(rec);
             if (rec.ref_id != active_cid) {
@@ -2771,7 +2790,7 @@ static int run_ref_bam_pipeline(
                 cur_bundle_end = rec.end;
                 open_pe_end = pb;
                 n_closed_bundles = 0;
-            } else if (rec.start > cur_bundle_end + 50 && rec.start > open_pe_end) {
+            } else if (rec.bam_pos > cur_bundle_end + 50 && rec.bam_pos > open_pe_end) {
                 ++n_closed_bundles;
                 if (batch_reads.size() >= kBatchReadLimit || n_closed_bundles >= kBatchBundleLimit) {
                     solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
@@ -2824,7 +2843,10 @@ static int run_ref_bam_pipeline(
 
     std::ofstream gtf(out_gtf);
     if (!gtf) return -3;
-    gtf << "# WEFT v0.5.0 reference-guided isoform assembly\n";
+#ifndef WEFT_VERSION_STR
+#define WEFT_VERSION_STR "0.9.2"
+#endif
+    gtf << "# WEFT v" WEFT_VERSION_STR " reference-guided isoform assembly\n";
     gtf << std::fixed << std::setprecision(3);
     for (const auto& tx : all_txs) {
         int32_t ts = tx.exons.front().first, te = tx.exons.back().second;

@@ -1,20 +1,18 @@
 #pragma once
 // WEFT Error-Tolerant Noisy Long-Read De Novo Isoform Assembler (ONT cDNA / direct RNA)
 // Pure C++20 / OpenMP, zero external dependencies:
-//   1. Depth-free pairwise banded edit-rate estimator on a 2,048-read reservoir sample
+//   1. Depth-free pairwise banded edit-rate estimator on a 4,096-read bottom-k KMV sample
 //   2. Terminal polyA/polyT tail trimming + canonical (w=5, k_m in {11, 12, 13}) minimizer sketching
 //   3. Hash-uniform inverted index + mutual-overlap co-linear minimizer chaining for gene clustering
 //   4. Longest-first splice-gap-aware isoform partitioning inside each locus
 //   5. Piecewise anchor-banded Needleman-Wunsch majority consensus polishing + spanning-read chimera filter
 //   6. Indexed O(M) cross-locus post-polish deduplication + Barron-Rissanen/Kraft FWER gating
 
-#include <zlib.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <numeric>
 #include <string>
@@ -348,7 +346,7 @@ static inline int lr_banded_edit_dist(const std::string& q, int q0, int qlen, co
     return (fd >= 0 && fd < W) ? prev[fd] : INF;
 }
 
-// Depth-free empirical per-base error estimator on a bounded reservoir sample of single-end reads:
+// Depth-free empirical per-base error estimator on a bounded bottom-k KMV sample of single-end reads:
 // Measures direct pairwise edit distance between overlapping same-isoform read pairs (2*eps*(1-eps) -> eps).
 // Completely invariant to sequencing depth (10 reads/tx to 1.1M+ reads) and works identically on FASTQ and FASTA!
 static inline double lr_estimate_depth_free_error(
