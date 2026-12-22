@@ -4297,3 +4297,64 @@ def test_unstranded_se_kmer_engine_antisense_shared_locus_preserves_per_transcri
         assert uf == [[h, rc(s)] for h, s in ur], "FASTA headers or record order differ under RC"
         assert uf == run(fq_f, threads=1), "1-thread vs 4-thread forward output differed"
         assert ur == run(fq_r, threads=1), "1-thread vs 4-thread RC output differed"
+
+
+def test_unstranded_pe_kmer_engine_exact_rc_and_mate_orientation_symmetry():
+    """Unstranded PE de novo assembly must be byte-identical across mate swap, RC+swap, RC-only, mixed
+    orientations, and thread counts, including overlapping/contained mates, cycles, and PE gap bridges."""
+    rng = np.random.default_rng(9503)
+    rc_tbl = str.maketrans("ACGTN", "TGCAN")
+    rc = lambda s: s.translate(rc_tbl)[::-1]
+    rand = lambda n: "".join(rng.choice(list("ACGT"), size=n))
+    txs, cores = [], set()
+    for _ in range(12):
+        e1, e2, e3, e4 = rand(140), rand(50), rand(50), rand(140)
+        txs += [e1 + e2 + e3 + e4, e1 + e4]
+        cores |= {(e1 + e2 + e3 + e4)[20:-20], (e1 + e4)[20:-20]}
+    u1, ov, u2 = rand(220), rand(80), rand(220)
+    txs += [u1 + ov, u2 + rc(ov)]
+    gap_tx, neg_tx, cyc = rand(900), rand(900), rand(260)
+    r1s, r2s = [], []
+    for t in txs:
+        for _ in range(30):
+            rl1, rl2 = int(rng.integers(75, 115)), int(rng.integers(75, 115))
+            fl = int(rng.integers(max(rl1, rl2), min(260, len(t)) + 1))
+            st = int(rng.integers(0, len(t) - fl + 1))
+            frag = t[st:st + fl]
+            r1s.append(frag[:rl1]); r2s.append(rc(frag[-rl2:]))
+    for t in txs[:24:2]:
+        r1s.extend([t[110:270]] * 12); r2s.extend([rc(t[145:225])] * 12)
+    for t, bridge in ((gap_tx, True), (neg_tx, False)):
+        for lo, hi in ((0, 458), (442, 900)):
+            for st in (list(range(lo, hi - 200 + 1, 5)) + [hi - 200]) * 2:
+                r1s.append(t[st:st + 100]); r2s.append(rc(t[st + 100:st + 200]))
+        if bridge:
+            for i in range(18):
+                r1s.append(t[320 + i * 2:420 + i * 2]); r2s.append(rc(t[470 + i * 2:570 + i * 2]))
+    for st in range(0, 260, 4):
+        frag = (cyc + cyc)[st:st + 160]
+        r1s.append(frag[:90]); r2s.append(rc(frag[-90:]))
+    ops = [((a, b), (b, a), (rc(b), rc(a)), (rc(a), rc(b)))[int(rng.integers(0, 4))] for a, b in zip(r1s, r2s)]
+    mr1, mr2 = [p[0] for p in ops], [p[1] for p in ops]
+    with tempfile.TemporaryDirectory() as td:
+        def run(name, a, b, threads=4):
+            f1, f2, o = os.path.join(td, f"{name}_1.fq"), os.path.join(td, f"{name}_2.fq"), os.path.join(td, f"{name}.fa")
+            with open(f1, "w") as o1, open(f2, "w") as o2:
+                for i, (s1, s2) in enumerate(zip(a, b)):
+                    o1.write(f"@r{i}\n{s1}\n+\n" + "I" * len(s1) + "\n")
+                    o2.write(f"@r{i}\n{s2}\n+\n" + "I" * len(s2) + "\n")
+            assemble_denovo(f1, o, r2_paths=f2, threads=threads, stranded="unstranded")
+            with open(o, "rb") as fh:
+                raw = fh.read()
+            return raw, [l for l in raw.decode().splitlines() if l and not l.startswith(">")]
+        b0, s0 = run("t0", r1s, r2s, threads=4)
+        assert all(any(c in s or rc(c) in s for s in s0) for c in cores), "Missing multi-isoform core"
+        assert any(gap_tx[50:-50] in s or rc(gap_tx[50:-50]) in s for s in s0), "Bridged transcript not stitched"
+        assert not any(neg_tx[50:-50] in s or rc(neg_tx[50:-50]) in s for s in s0), "Unbridged control falsely fused"
+        for name, a, b, th in (
+            ("t0_1t", r1s, r2s, 1), ("swap", r2s, r1s, 4),
+            ("rc_swap", [rc(x) for x in r2s], [rc(x) for x in r1s], 4),
+            ("rc_only", [rc(x) for x in r1s], [rc(x) for x in r2s], 4),
+            ("mixed", mr1, mr2, 4),
+        ):
+            assert run(name, a, b, threads=th)[0] == b0, f"Unstranded PE output differed for {name}"
