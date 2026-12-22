@@ -2209,8 +2209,8 @@ static inline uint64_t splitmix64(uint64_t x) {
 }
 
 
-static inline std::string revcomp_str(const std::string& s) {
-    std::string out(s.size(), 'N');
+static inline void revcomp_into(const std::string& s, std::string& out) {
+    out.resize(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         char c = s[s.size() - 1 - i];
         switch (c) {
@@ -2221,6 +2221,11 @@ static inline std::string revcomp_str(const std::string& s) {
             default: out[i] = 'N'; break;
         }
     }
+}
+
+static inline std::string revcomp_str(const std::string& s) {
+    std::string out;
+    revcomp_into(s, out);
     return out;
 }
 
@@ -3438,7 +3443,7 @@ static DeNovoStats run_denovo_pipeline(
     }
 
     using MeuKey = std::tuple<std::vector<int>, std::vector<int>, uint8_t>;
-    std::vector<std::map<MeuKey, double>> loc_agg_meus(n_loci);
+    std::vector<std::map<MeuKey, std::pair<double, int64_t>>> loc_agg_meus(n_loci);
     auto thread_one = [&](const std::string& r, int& out_lid, std::vector<int>& out_path) {
         out_lid = -1;
         out_path.clear();
@@ -3472,7 +3477,8 @@ static DeNovoStats run_denovo_pipeline(
 
     int rc5 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
         size_t n_c = c1.size();
-        std::vector<std::vector<std::pair<int, MeuKey>>> tl_keys(nt_dn);
+        struct TlMeu { int lid; MeuKey key; int8_t vote; };
+        std::vector<std::vector<TlMeu>> tl_keys(nt_dn);
 #pragma omp parallel
         {
             int tid = 0;
@@ -3481,6 +3487,7 @@ static DeNovoStats run_denovo_pipeline(
 #endif
             auto& lbuf = tl_keys[tid];
             std::vector<int> p1, p2;
+            std::string rc_buf;
 #pragma omp for schedule(static)
             for (size_t idx = 0; idx < n_c; ++idx) {
                 if (is_paired) {
@@ -3501,28 +3508,42 @@ static DeNovoStats run_denovo_pipeline(
                                     if (compat) {
                                         std::vector<int> merged(first.begin(), first.begin() + pos_join);
                                         merged.insert(merged.end(), second.begin(), second.end());
-                                        lbuf.push_back({lid1, {std::move(merged), {}, 1u}});
+                                        lbuf.push_back({lid1, {std::move(merged), {}, 1u}, 0});
                                     } else {
-                                        lbuf.push_back({lid1, {first, {}, 0u}});
-                                        lbuf.push_back({lid1, {second, {}, 0u}});
+                                        lbuf.push_back({lid1, {first, {}, 0u}, 0});
+                                        lbuf.push_back({lid1, {second, {}, 0u}, 0});
                                     }
-                                } else lbuf.push_back({lid1, {first, second, 1u}});
-                            } else lbuf.push_back({lid1, {first, second, 1u}});
+                                } else lbuf.push_back({lid1, {first, second, 1u}, 0});
+                            } else lbuf.push_back({lid1, {first, second, 1u}, 0});
                         } else {
-                            if (lid1 >= 0 && !p1.empty()) lbuf.push_back({lid1, {p1, {}, 0u}});
-                            if (lid2 >= 0 && !p2.empty()) lbuf.push_back({lid2, {p2, {}, 0u}});
+                            if (lid1 >= 0 && !p1.empty()) lbuf.push_back({lid1, {p1, {}, 0u}, 0});
+                            if (lid2 >= 0 && !p2.empty()) lbuf.push_back({lid2, {p2, {}, 0u}, 0});
                         }
                     }
                 } else {
-                    int lid = -1;
-                    thread_one(c1[idx], lid, p1);
-                    if (lid < 0 && add_rc) thread_one(revcomp_str(c1[idx]), lid, p1);
-                    if (lid >= 0 && !p1.empty()) lbuf.push_back({lid, {p1, {}, 0u}});
+                    // Unstranded reads are evidence for both mirror loci, as in the paired branch above.
+                    int n_ori = add_rc ? 2 : 1;
+                    for (int ori = 0; ori < n_ori; ++ori) {
+                        int lid = -1;
+                        if (ori == 0) {
+                            thread_one(c1[idx], lid, p1);
+                        } else {
+                            revcomp_into(c1[idx], rc_buf);
+                            thread_one(rc_buf, lid, p1);
+                        }
+                        if (lid < 0 || p1.empty()) continue;
+                        lbuf.push_back({lid, {p1, {}, 0u}, static_cast<int8_t>(add_rc ? (ori == 0 ? 1 : -1) : 0)});
+                    }
                 }
             }
         }
-        for (auto& lbuf : tl_keys)
-            for (auto& kv : lbuf) loc_agg_meus[kv.first][kv.second] += 1.0;
+        for (auto& lbuf : tl_keys) {
+            for (auto& e : lbuf) {
+                auto& acc = loc_agg_meus[e.lid][e.key];
+                acc.first += 1.0;
+                acc.second += e.vote;
+            }
+        }
     });
     if (rc5 != 0) { stats.status = rc5; return stats; }
     log_stage("Pass 5 thread MEUs", static_cast<uint64_t>(n_loci));
@@ -3530,13 +3551,18 @@ static DeNovoStats run_denovo_pipeline(
     table.clear_all();
 
     std::vector<std::vector<MEU>> loc_meus(n_loci);
+    const bool track_se_strand = (!is_paired && add_rc);
+    std::vector<std::vector<std::pair<std::vector<int>, int64_t>>> loc_path_votes(track_se_strand ? n_loci : 0);
     int n_loci_surviving = 0;
     for (int lid = 0; lid < n_loci; ++lid) {
         double w_loc = 0.0;
         loc_meus[lid].reserve(loc_agg_meus[lid].size());
+        if (track_se_strand) loc_path_votes[lid].reserve(loc_agg_meus[lid].size());
         for (auto& kv : loc_agg_meus[lid]) {
-            w_loc += kv.second;
-            loc_meus[lid].push_back({std::get<0>(kv.first), std::get<1>(kv.first), kv.second, 0u, std::get<2>(kv.first)});
+            w_loc += kv.second.first;
+            if (track_se_strand && kv.second.second != 0)
+                loc_path_votes[lid].push_back({std::get<0>(kv.first), kv.second.second});
+            loc_meus[lid].push_back({std::get<0>(kv.first), std::get<1>(kv.first), kv.second.first, 0u, std::get<2>(kv.first)});
         }
         loc_agg_meus[lid].clear();
         if (w_loc >= 2.0) ++n_loci_surviving;
@@ -3600,14 +3626,49 @@ static DeNovoStats run_denovo_pipeline(
         if (!loc_meus[lid].empty()) sols[lid] = solve_locus_internal(loc_dags[lid], loc_meus[lid]);
     }
 
-    struct EmittedCand { int lid, tidx; std::string seq; double abund, dmdl; int n_unphased; };
+    struct EmittedCand { int lid, tidx; std::string seq; double abund, dmdl; int n_unphased; double strand_vote; };
     std::vector<EmittedCand> cands;
+    const size_t min_len = std::max<size_t>(100, static_cast<size_t>(2 * k));
+    std::vector<double> path_votes;
+    std::vector<size_t> matched;
     for (int lid = 0; lid < n_loci; ++lid) {
         const auto& s = sols[lid];
-        for (size_t i = 0; i < s.sequences.size(); ++i) {
+        const size_t n_sol = s.sequences.size();
+        path_votes.clear();
+        if (track_se_strand && n_sol > 0 && !loc_path_votes[lid].empty()) {
+            const size_t n_paths = std::min(n_sol, std::min(s.paths.size(), s.abundances.size()));
+            path_votes.assign(n_sol, 0.0);
+            for (const auto& pv : loc_path_votes[lid]) {
+                const auto& sp = pv.first;
+                if (sp.empty()) continue;
+                matched.clear();
+                double sum_ab = 0.0;
+                for (size_t j = 0; j < n_paths; ++j) {
+                    const auto& fp = s.paths[j];
+                    if (sp.size() <= fp.size()
+                        && std::search(fp.begin(), fp.end(), sp.begin(), sp.end()) != fp.end()) {
+                        matched.push_back(j);
+                        sum_ab += std::max(0.0, s.abundances[j]);
+                    }
+                }
+                if (matched.empty()) continue;
+                const double vote = static_cast<double>(pv.second);
+                if (matched.size() == 1) {
+                    path_votes[matched[0]] += vote;
+                } else if (sum_ab > 0.0) {
+                    for (size_t j : matched)
+                        path_votes[j] += vote * (std::max(0.0, s.abundances[j]) / sum_ab);
+                } else {
+                    const double share = vote / static_cast<double>(matched.size());
+                    for (size_t j : matched) path_votes[j] += share;
+                }
+            }
+        }
+        for (size_t i = 0; i < n_sol; ++i) {
             const std::string& seq = s.sequences[i];
-            if (seq.size() < std::max<size_t>(100, static_cast<size_t>(2 * k))) continue;
-            cands.push_back({lid, static_cast<int>(i + 1), seq, s.abundances[i], s.delta_mdl, static_cast<int>(s.unphased_bridges.size())});
+            if (seq.size() < min_len) continue;
+            const double sv = (i < path_votes.size()) ? path_votes[i] : 0.0;
+            cands.push_back({lid, static_cast<int>(i + 1), seq, s.abundances[i], s.delta_mdl, static_cast<int>(s.unphased_bridges.size()), sv});
         }
     }
     if (add_rc) {
@@ -3655,7 +3716,7 @@ static DeNovoStats run_denovo_pipeline(
             << " abund=" << c.abund
             << " delta_mdl=" << c.dmdl
             << " unphased_bridges=" << c.n_unphased
-            << "\n" << seq << "\n";
+            << "\n" << (c.strand_vote < 0.0 ? revcomp_str(seq) : seq) << "\n";
     }
     stats.n_transcripts = tx_id;
     log_stage("Pass 6 solve & write", static_cast<uint64_t>(tx_id));

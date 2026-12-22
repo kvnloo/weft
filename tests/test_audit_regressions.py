@@ -4217,3 +4217,83 @@ def test_v094_multi_bam_midheader_extra_contig_and_content_order_invariance():
         weft.assemble_reference([ba, bc], gc1, ref_fasta=fa, threads=2)
         weft.assemble_reference([bc, ba], gc2, ref_fasta=fa, threads=2)
         assert open(gc1).read() == open(gc2).read(), "Cyclic @SQ order fallback differed across [A, C] vs [C, A]!"
+
+
+def test_unstranded_se_kmer_engine_exact_rc_symmetry_across_shared_3p_element():
+    """Accurate unstranded SE reads (k-mer engine) from 1,000 two-isoform genes ending in one shared 200-bp
+    element assemble to exactly the reverse-complemented records under full RC. The element is split out as its
+    own hub locus, so an RC read touches it first and must not lose its gene evidence to it."""
+    rng = np.random.default_rng(9501)
+    rc_tbl = str.maketrans("ACGT", "TGCA")
+    def rc(s): return s.translate(rc_tbl)[::-1]
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    shared = rand(200)
+    bodies = []
+    for _ in range(1000):
+        a, b, c = rand(120), rand(60), rand(120)
+        bodies += [a + b + c, a + c]
+    reads = [t + shared for t in bodies for _ in range(5)]
+    with tempfile.TemporaryDirectory() as td:
+        fq_f, fq_r = os.path.join(td, "f.fq"), os.path.join(td, "r.fq")
+        with open(fq_f, "w") as ff, open(fq_r, "w") as fr:
+            for i, s in enumerate(reads):
+                ff.write(f"@r{i}\n{s}\n+\n{'I' * len(s)}\n")
+                fr.write(f"@r{i}\n{rc(s)}\n+\n{'I' * len(s)}\n")
+        def run(fq, mode, threads=4):
+            out = os.path.join(td, "o.fa")
+            assemble_denovo(fq, out, threads=threads, stranded=mode)
+            recs = []
+            for l in open(out):
+                if l.startswith(">"): recs.append([l.strip(), ""])
+                else: recs[-1][1] += l.strip()
+            return recs
+        # Control: stranded modes thread one orientation only and already mirror exactly.
+        fwd = run(fq_f, "forward")
+        assert fwd and fwd == run(fq_r, "reverse")
+
+        uf, ur = run(fq_f, "unstranded"), run(fq_r, "unstranded")
+        sf, sr = {s for _, s in uf}, {rc(s) for _, s in ur}
+        # Every isoform is recovered from either strand, and emitted on the strand of its reads.
+        core = {t[20:-20] for t in bodies}
+        for name, seqs in (("forward", sf), ("RC", sr)):
+            found = {s[i:i + n] for s in seqs for n in (200, 260) for i in range(len(s) - n + 1)} & core
+            assert found == core, f"{name} input recovered {len(found)}/{len(core)} isoforms ({len(seqs)} contigs)"
+        assert sf == sr, f"{len(sf ^ sr)} contigs differ under RC"
+        assert uf == [[h, rc(s)] for h, s in ur], "FASTA headers or record order differ under RC"
+        assert uf == run(fq_f, "unstranded", threads=1), "1-thread vs 4-thread forward output differed"
+        assert ur == run(fq_r, "unstranded", threads=1), "1-thread vs 4-thread RC output differed"
+
+
+@pytest.mark.parametrize("n_short_shared", [0, 10])
+def test_unstranded_se_kmer_engine_antisense_shared_locus_preserves_per_transcript_strand(n_short_shared):
+    """Two transcripts in one locus sharing an antisense element (A = a1+S+a2 at 10x, B = b1+rc(S)+b2 at 5x,
+    with or without short reads strictly inside S) must both emit sense on forward input and rc(A)/rc(B) on RC input."""
+    rng = np.random.default_rng(9502)
+    rc_tbl = str.maketrans("ACGT", "TGCA")
+    def rc(s): return s.translate(rc_tbl)[::-1]
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    a1, a2, b1, b2, shared = rand(200), rand(200), rand(200), rand(200), rand(80)
+    tx_a = a1 + shared + a2
+    tx_b = b1 + rc(shared) + b2
+    reads = [tx_a] * 10 + [tx_b] * 5 + [shared[10:70]] * n_short_shared
+    with tempfile.TemporaryDirectory() as td:
+        fq_f, fq_r = os.path.join(td, "f.fq"), os.path.join(td, "r.fq")
+        with open(fq_f, "w") as ff, open(fq_r, "w") as fr:
+            for i, s in enumerate(reads):
+                ff.write(f"@r{i}\n{s}\n+\n{'I' * len(s)}\n")
+                fr.write(f"@r{i}\n{rc(s)}\n+\n{'I' * len(s)}\n")
+        def run(fq, threads=4):
+            out = os.path.join(td, "o.fa")
+            assemble_denovo(fq, out, threads=threads, stranded="unstranded")
+            recs = []
+            for l in open(out):
+                if l.startswith(">"): recs.append([l.strip(), ""])
+                else: recs[-1][1] += l.strip()
+            return recs
+        uf, ur = run(fq_f, threads=4), run(fq_r, threads=4)
+        sf, sr = {s for _, s in uf}, {s for _, s in ur}
+        assert tx_a in sf and tx_b in sf, f"Expected sense A and B in forward output; got {len(sf)} contigs (rc_a={rc(tx_a) in sf}, rc_b={rc(tx_b) in sf})"
+        assert rc(tx_a) in sr and rc(tx_b) in sr, f"Expected rc(A) and rc(B) in RC output; got {len(sr)} contigs"
+        assert uf == [[h, rc(s)] for h, s in ur], "FASTA headers or record order differ under RC"
+        assert uf == run(fq_f, threads=1), "1-thread vs 4-thread forward output differed"
+        assert ur == run(fq_r, threads=1), "1-thread vs 4-thread RC output differed"
