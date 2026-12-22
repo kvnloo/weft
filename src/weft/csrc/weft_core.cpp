@@ -3031,8 +3031,21 @@ static DeNovoStats run_denovo_pipeline(
         for (size_t i = 0; i < table.shards[s].slots.size(); ++i) {
             const auto& e = table.shards[s].slots[i];
             if (e.key == UINT64_MAX || e.out_mask == 0) continue;
-            for (int b = 0; b < 4; ++b)
-                if ((e.out_mask & (1 << b)) && !(e.vis_mask & (1 << b))) trace_unitig(e.key, b);
+            for (int b = 0; b < 4; ++b) {
+                if (!(e.out_mask & (1 << b)) || (e.vis_mask & (1 << b))) continue;
+                // Only pure cycles (every k-mer 1-in/1-out) remain: start at the minimum k-mer, not the first hash slot.
+                uint64_t start_km = e.key, cur = e.key;
+                int b_start = b, cb = b;
+                while (true) {
+                    cur = ((cur << 2) | static_cast<uint64_t>(cb)) & k_mask;
+                    const auto* en = table.find(cur);
+                    if (cur == e.key || !en || popcnt4(en->in_mask) != 1 || popcnt4(en->out_mask) != 1) break;
+                    cb = 0;
+                    while (!(en->out_mask & (1 << cb))) ++cb;
+                    if (cur < start_km) { start_km = cur; b_start = cb; }
+                }
+                trace_unitig(start_km, b_start);
+            }
         }
     }
 
@@ -3100,21 +3113,6 @@ static DeNovoStats run_denovo_pipeline(
         std::map<std::pair<int, int>, BridgeRec> gap_bridges;
         std::map<std::pair<int, int>, int> pe_links;
 
-        auto uid_edge = [&](const std::string& r, bool want_last) -> int {
-            uint64_t km = 0; int valid = 0, found = -1;
-            for (size_t i = 0; i < r.size(); ++i) {
-                int b = base_to_2bit(r[i]);
-                if (b < 0) { valid = 0; km = 0; continue; }
-                if (valid >= k) {
-                    const auto* e = table.find(km);
-                    if (e && e->trans_uid[b] >= 0) { found = e->trans_uid[b]; if (!want_last) return found; }
-                }
-                km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
-                ++valid;
-            }
-            return found;
-        };
-
         int rc_g = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
             std::vector<std::map<std::pair<int, int>, BridgeRec>> tl_gaps(nt_dn);
             std::vector<std::map<std::pair<int, int>, int>> tl_pe(nt_dn);
@@ -3126,9 +3124,10 @@ static DeNovoStats run_denovo_pipeline(
 #endif
                 auto& lg = tl_gaps[tid];
                 auto& lp = tl_pe[tid];
-                auto scan_gap = [&](const std::string& r) {
-                    if (static_cast<int>(r.size()) < k + 2) return;
-                    uint64_t km = 0; int valid = 0, last_u = -1, last_pos = -1;
+                std::string ra, rb;
+                // Records read-anchored gap bridges and returns the read's {first, last} unitig IDs (-1 if none).
+                auto scan_gap = [&](const std::string& r) -> std::pair<int, int> {
+                    uint64_t km = 0; int valid = 0, last_u = -1, last_pos = -1, first_uid = -1, last_uid = -1;
                     for (size_t i = 0; i < r.size(); ++i) {
                         int b = base_to_2bit(r[i]);
                         if (b < 0) { valid = 0; km = 0; last_u = -1; continue; }
@@ -3136,6 +3135,8 @@ static DeNovoStats run_denovo_pipeline(
                             const auto* e = table.find(km);
                             if (e && e->trans_uid[b] >= 0) {
                                 int uid = e->trans_uid[b], cur_pos = static_cast<int>(i);
+                                if (first_uid < 0) first_uid = uid;
+                                last_uid = uid;
                                 if (last_u >= 0 && uid != last_u && u_out_deg[last_u] == 0 && u_in_deg[uid] == 0) {
                                     int gap = cur_pos - last_pos;
                                     if (gap >= 2 && gap <= k + 45) {
@@ -3153,26 +3154,23 @@ static DeNovoStats run_denovo_pipeline(
                         km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
                         ++valid;
                     }
+                    return {first_uid, last_uid};
                 };
 #pragma omp for schedule(static)
                 for (size_t i = 0; i < c1.size(); ++i) {
                     if (!is_paired) {
                         scan_gap(c1[i]);
-                        if (add_rc) scan_gap(revcomp_str(c1[i]));
+                        if (add_rc) { revcomp_into(c1[i], ra); scan_gap(ra); }
                     } else {
-                        scan_gap(c1[i]);
-                        scan_gap(c2[i]);
                         const std::string& a = (stranded_mode == 2) ? c2[i] : c1[i];
                         const std::string& b = (stranded_mode == 2) ? c1[i] : c2[i];
-                        int u1 = uid_edge(a, true), u2 = uid_edge(b, false);
+                        int u1 = scan_gap(a).second, u2 = scan_gap(b).first;
                         bool added_fwd = (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0);
                         if (added_fwd) lp[{u1, u2}] += 1;
                         if (add_rc) {
-                            std::string ra = revcomp_str(a);
-                            std::string rb = revcomp_str(b);
-                            scan_gap(ra);
-                            scan_gap(rb);
-                            int r1 = uid_edge(rb, true), r2 = uid_edge(ra, false);
+                            revcomp_into(a, ra);
+                            revcomp_into(b, rb);
+                            int r1 = scan_gap(rb).second, r2 = scan_gap(ra).first;
                             if (r1 >= 0 && r2 >= 0 && r1 != r2 && u_out_deg[r1] == 0 && u_in_deg[r2] == 0 && (!added_fwd || r1 != u1 || r2 != u2)) {
                                 lp[{r1, r2}] += 1;
                             }
@@ -3495,7 +3493,10 @@ static DeNovoStats run_denovo_pipeline(
                     for (int ori = 0; ori < n_ori; ++ori) {
                         int lid1 = -1, lid2 = -1;
                         if (ori == 0) { thread_one(c1[idx], lid1, p1); thread_one(c2[idx], lid2, p2); }
-                        else { thread_one(revcomp_str(c2[idx]), lid1, p1); thread_one(revcomp_str(c1[idx]), lid2, p2); }
+                        else {
+                            revcomp_into(c2[idx], rc_buf); thread_one(rc_buf, lid1, p1);
+                            revcomp_into(c1[idx], rc_buf); thread_one(rc_buf, lid2, p2);
+                        }
                         if (lid1 >= 0 && lid1 == lid2 && !p1.empty() && !p2.empty()) {
                             auto& first = (p1[0] <= p2[0]) ? p1 : p2;
                             auto& second = (p1[0] <= p2[0]) ? p2 : p1;
@@ -3508,6 +3509,8 @@ static DeNovoStats run_denovo_pipeline(
                                     if (compat) {
                                         std::vector<int> merged(first.begin(), first.begin() + pos_join);
                                         merged.insert(merged.end(), second.begin(), second.end());
+                                        // A contained mate must not truncate the longer mate's path.
+                                        if (merged.size() < first.size()) merged.insert(merged.end(), first.begin() + merged.size(), first.end());
                                         lbuf.push_back({lid1, {std::move(merged), {}, 1u}, 0});
                                     } else {
                                         lbuf.push_back({lid1, {first, {}, 0u}, 0});

@@ -4297,3 +4297,125 @@ def test_unstranded_se_kmer_engine_antisense_shared_locus_preserves_per_transcri
         assert uf == [[h, rc(s)] for h, s in ur], "FASTA headers or record order differ under RC"
         assert uf == run(fq_f, threads=1), "1-thread vs 4-thread forward output differed"
         assert ur == run(fq_r, threads=1), "1-thread vs 4-thread RC output differed"
+
+
+def _denovo_contigs(td, r1s, r2s=None, stranded="unstranded", threads=4):
+    """Assemble and return (raw FASTA bytes, contig sequences)."""
+    f1, f2, out = (os.path.join(td, n) for n in ("1.fq", "2.fq", "o.fa"))
+    for path, seqs in ((f1, r1s), (f2, r2s or ())):
+        with open(path, "w") as fh:
+            fh.writelines(f"@r{i}\n{s}\n+\n{'I' * len(s)}\n" for i, s in enumerate(seqs))
+    assemble_denovo(f1, out, r2_paths=f2 if r2s else None, threads=threads, stranded=stranded)
+    with open(out, "rb") as fh:
+        raw = fh.read()
+    return raw, [l for l in raw.decode().splitlines() if not l.startswith(">")]
+
+
+def _rc(s):
+    return s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+
+
+def _has(core, contigs):
+    return any(core in s or _rc(core) in s for s in contigs)
+
+
+def _fr_tile(t, lo, hi):
+    """Inward-facing 2x100 FR pairs with a 200 bp insert tiled twice across t[lo:hi]."""
+    starts = list(range(lo, hi - 200, 5)) + [hi - 200]
+    return [(t[s:s + 100], _rc(t[s + 100:s + 200])) for s in starts for _ in range(2)]
+
+
+@pytest.mark.parametrize("mode", ["forward", "reverse", "unstranded"])
+def test_pe_kmer_engine_contained_mate_keeps_longer_mate_phasing(mode):
+    """Isoforms A-M-B and C-M-D are phased only by a long mate across M; a mate contained in it must not cut its path."""
+    rng = np.random.default_rng(9503)
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    pairs, true_tx, chimeras = [], [], []
+    for _ in range(8):
+        a, b, c, d, m = rand(300), rand(300), rand(300), rand(300), rand(60)
+        true_tx += [a + m + b, c + m + d]
+        chimeras += [a + m + d, c + m + b]
+        for t in true_tx[-2:]:
+            pairs += [(t[s:s + 160], _rc(t[305:355])) for s in range(251, 300, 3) for _ in range(2)]
+            pairs += _fr_tile(t, 0, 310) + _fr_tile(t, 350, 660)
+    r1s, r2s = zip(*pairs)
+    if mode == "reverse":
+        r1s, r2s = r2s, r1s
+    with tempfile.TemporaryDirectory() as td:
+        contigs = _denovo_contigs(td, r1s, r2s, mode)[1]
+    assert all(_has(t[20:-20], contigs) for t in true_tx), "isoform lost"
+    assert not any(_has(t[280:-280], contigs) for t in chimeras), "chimeric isoform emitted"
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("mode", ["forward", "reverse", "unstranded"])
+def test_kmer_engine_pure_cycles_start_at_min_kmer(mode, paired):
+    """A circular transcript must be cut at its minimum k-mer, independent of k-mer hash-slot order, in every mode."""
+    rng = np.random.default_rng(9504)
+    cycles = ["".join(rng.choice(list("ACGT"), size=260)) for _ in range(8)]
+    pairs = []
+    for cyc in cycles:
+        for s in range(0, 260, 4):
+            frag = (cyc + cyc)[s:s + 160]
+            pairs.append((frag[:110], _rc(frag[-110:])))
+    r1s, r2s = zip(*pairs)
+    if not paired:
+        r1s, r2s = (r1s if mode != "reverse" else [_rc(s) for s in r1s]), None
+    elif mode == "reverse":
+        r1s, r2s = r2s, r1s
+    with tempfile.TemporaryDirectory() as td:
+        contigs = _denovo_contigs(td, r1s, r2s, mode)[1]
+    for cyc in cycles:
+        assert any(s[:260] in cyc + cyc or _rc(s[:260]) in cyc + cyc for s in contigs), "cycle not recovered"
+    for s in contigs:
+        k = len(s) - 260
+        assert s[:k] == s[260:], "contig is not one turn of the cycle"
+        strands = (s, _rc(s)) if mode == "unstranded" else (s,)  # unstranded output may report either strand
+        assert any(x[:k] == min(x[i:i + k] for i in range(260)) for x in strands), "cycle not cut at its minimum k-mer"
+
+
+def test_unstranded_pe_kmer_engine_mate_swap_symmetry():
+    """Swapping mates is the molecule-level RC of an FR library: output must be byte-identical, including PE gap bridges."""
+    rng = np.random.default_rng(9505)
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    pairs, cores = [], []
+    for _ in range(6):
+        e1, e2, e3 = rand(150), rand(70), rand(150)
+        for t in (e1 + e2 + e3, e1 + e3):
+            cores.append(t[20:-20])
+            pairs += _fr_tile(t, 0, len(t))
+            pairs += [(t[110:270], _rc(t[145:225]))] * 6  # contained mate
+    gap_tx, neg_tx, cyc = rand(900), rand(900), rand(260)
+    for t in (gap_tx, neg_tx):
+        pairs += _fr_tile(t, 0, 458) + _fr_tile(t, 442, 900)  # 16 bp overlap (< k) at the coverage break
+    pairs += [(gap_tx[i:i + 100], _rc(gap_tx[i + 150:i + 250])) for i in range(320, 356, 2)]
+    pairs += [((cyc + cyc)[s:s + 90], _rc((cyc + cyc)[s + 70:s + 160])) for s in range(0, 260, 4)]
+    r1s, r2s = zip(*pairs)
+    mixed = [(q, p) if rng.integers(2) else (p, q) for p, q in pairs]
+    with tempfile.TemporaryDirectory() as td:
+        ref, contigs = _denovo_contigs(td, r1s, r2s)
+        assert all(_has(c, contigs) for c in cores), "isoform not recovered"
+        assert _has(gap_tx[50:-50], contigs), "PE-supported gap not bridged"
+        assert not _has(neg_tx[50:-50], contigs), "gap without PE support was bridged"
+        assert ref == _denovo_contigs(td, r1s, r2s, threads=1)[0], "1-thread vs 4-thread output differed"
+        assert ref == _denovo_contigs(td, r2s, r1s)[0], "mate-swapped output differed"
+        assert ref == _denovo_contigs(td, *zip(*mixed))[0], "per-pair mate-swapped output differed"
+
+
+@pytest.mark.parametrize("mode", ["forward", "unstranded"])
+@pytest.mark.parametrize("bridged", [False, True])
+def test_fr_pairs_do_not_join_transcript_ends_sharing_short_repeat(mode, bridged):
+    """Transcript ends share a 16 bp repeat (< k). Inward FR pairs across an internal coverage break link left -> right
+    only; a right -> left link would join the outer ends through the repeat and scramble the transcript."""
+    rng = np.random.default_rng(9506)
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    rep = rand(16)
+    for _ in range(6):
+        t = rep + rand(868) + rep
+        lo, hi = (458, 442) if bridged else (440, 460)  # 16 bp overlap (joinable) or a real 20 bp gap
+        pairs = _fr_tile(t, 0, lo) + _fr_tile(t, hi, 900)
+        pairs += [(t[i:i + 100], _rc(t[i + 150:i + 250])) for i in range(320, 341, 2)]
+        with tempfile.TemporaryDirectory() as td:
+            contigs = _denovo_contigs(td, *zip(*pairs), mode)[1]
+        assert contigs and all(s in t or _rc(s) in t for s in contigs), "scrambled contig joined through the end repeat"
+        assert _has(t[20:-20], contigs) == bridged, "coverage gap joined" if not bridged else "true bridge lost"
