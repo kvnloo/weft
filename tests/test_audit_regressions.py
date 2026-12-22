@@ -4262,3 +4262,37 @@ def test_unstranded_se_kmer_engine_exact_rc_symmetry_across_shared_3p_element():
         assert uf == [[h, rc(s)] for h, s in ur], "FASTA headers or record order differ under RC"
         assert uf == run(fq_f, "unstranded", threads=1), "1-thread vs 4-thread forward output differed"
         assert ur == run(fq_r, "unstranded", threads=1), "1-thread vs 4-thread RC output differed"
+
+
+def test_unstranded_se_kmer_engine_antisense_shared_locus_preserves_per_transcript_strand():
+    """Two transcripts in one locus sharing an antisense element (A = a1+S+a2 at 10x, B = b1+rc(S)+b2 at 5x)
+    must both emit sense on forward input and rc(A)/rc(B) on RC input via per-path strand voting."""
+    rng = np.random.default_rng(9502)
+    rc_tbl = str.maketrans("ACGT", "TGCA")
+    def rc(s): return s.translate(rc_tbl)[::-1]
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    a1, a2, b1, b2, shared = rand(200), rand(200), rand(200), rand(200), rand(80)
+    tx_a = a1 + shared + a2
+    tx_b = b1 + rc(shared) + b2
+    reads = [tx_a] * 10 + [tx_b] * 5
+    with tempfile.TemporaryDirectory() as td:
+        fq_f, fq_r = os.path.join(td, "f.fq"), os.path.join(td, "r.fq")
+        with open(fq_f, "w") as ff, open(fq_r, "w") as fr:
+            for i, s in enumerate(reads):
+                ff.write(f"@r{i}\n{s}\n+\n{"I" * len(s)}\n")
+                fr.write(f"@r{i}\n{rc(s)}\n+\n{"I" * len(s)}\n")
+        def run(fq, threads=4):
+            out = os.path.join(td, "o.fa")
+            assemble_denovo(fq, out, threads=threads, stranded="unstranded")
+            recs = []
+            for l in open(out):
+                if l.startswith(">"): recs.append([l.strip(), ""])
+                else: recs[-1][1] += l.strip()
+            return recs
+        uf, ur = run(fq_f, threads=4), run(fq_r, threads=4)
+        sf, sr = {s for _, s in uf}, {s for _, s in ur}
+        assert tx_a in sf and tx_b in sf, f"Expected sense A and B in forward output; got {len(sf)} contigs (rc_a={rc(tx_a) in sf}, rc_b={rc(tx_b) in sf})"
+        assert rc(tx_a) in sr and rc(tx_b) in sr, f"Expected rc(A) and rc(B) in RC output; got {len(sr)} contigs"
+        assert uf == [[h, rc(s)] for h, s in ur], "FASTA headers or record order differ under RC"
+        assert uf == run(fq_f, threads=1), "1-thread vs 4-thread forward output differed"
+        assert ur == run(fq_r, threads=1), "1-thread vs 4-thread RC output differed"
