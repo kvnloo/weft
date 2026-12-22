@@ -2209,8 +2209,8 @@ static inline uint64_t splitmix64(uint64_t x) {
 }
 
 
-static inline std::string revcomp_str(const std::string& s) {
-    std::string out(s.size(), 'N');
+static inline void revcomp_into(const std::string& s, std::string& out) {
+    out.resize(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         char c = s[s.size() - 1 - i];
         switch (c) {
@@ -2221,6 +2221,11 @@ static inline std::string revcomp_str(const std::string& s) {
             default: out[i] = 'N'; break;
         }
     }
+}
+
+static inline std::string revcomp_str(const std::string& s) {
+    std::string out;
+    revcomp_into(s, out);
     return out;
 }
 
@@ -3439,6 +3444,7 @@ static DeNovoStats run_denovo_pipeline(
 
     using MeuKey = std::tuple<std::vector<int>, std::vector<int>, uint8_t>;
     std::vector<std::map<MeuKey, double>> loc_agg_meus(n_loci);
+    std::vector<int64_t> loc_strand(n_loci, 0);  // SE reads threaded as given minus reverse-complemented
     auto thread_one = [&](const std::string& r, int& out_lid, std::vector<int>& out_path) {
         out_lid = -1;
         out_path.clear();
@@ -3473,6 +3479,7 @@ static DeNovoStats run_denovo_pipeline(
     int rc5 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
         size_t n_c = c1.size();
         std::vector<std::vector<std::pair<int, MeuKey>>> tl_keys(nt_dn);
+        std::vector<std::vector<std::pair<int, int8_t>>> tl_strand(nt_dn);
 #pragma omp parallel
         {
             int tid = 0;
@@ -3480,7 +3487,9 @@ static DeNovoStats run_denovo_pipeline(
             tid = omp_get_thread_num();
 #endif
             auto& lbuf = tl_keys[tid];
+            auto& sbuf = tl_strand[tid];
             std::vector<int> p1, p2;
+            std::string rc_buf;
 #pragma omp for schedule(static)
             for (size_t idx = 0; idx < n_c; ++idx) {
                 if (is_paired) {
@@ -3514,15 +3523,27 @@ static DeNovoStats run_denovo_pipeline(
                         }
                     }
                 } else {
-                    int lid = -1;
-                    thread_one(c1[idx], lid, p1);
-                    if (lid < 0 && add_rc) thread_one(revcomp_str(c1[idx]), lid, p1);
-                    if (lid >= 0 && !p1.empty()) lbuf.push_back({lid, {p1, {}, 0u}});
+                    // Unstranded reads are evidence for both mirror loci, as in the paired branch above.
+                    int n_ori = add_rc ? 2 : 1;
+                    for (int ori = 0; ori < n_ori; ++ori) {
+                        int lid = -1;
+                        if (ori == 0) {
+                            thread_one(c1[idx], lid, p1);
+                        } else {
+                            revcomp_into(c1[idx], rc_buf);
+                            thread_one(rc_buf, lid, p1);
+                        }
+                        if (lid < 0 || p1.empty()) continue;
+                        lbuf.push_back({lid, {p1, {}, 0u}});
+                        if (add_rc) sbuf.push_back({lid, static_cast<int8_t>(ori == 0 ? 1 : -1)});
+                    }
                 }
             }
         }
         for (auto& lbuf : tl_keys)
             for (auto& kv : lbuf) loc_agg_meus[kv.first][kv.second] += 1.0;
+        for (auto& sbuf : tl_strand)
+            for (const auto& sv : sbuf) loc_strand[sv.first] += sv.second;
     });
     if (rc5 != 0) { stats.status = rc5; return stats; }
     log_stage("Pass 5 thread MEUs", static_cast<uint64_t>(n_loci));
@@ -3655,7 +3676,7 @@ static DeNovoStats run_denovo_pipeline(
             << " abund=" << c.abund
             << " delta_mdl=" << c.dmdl
             << " unphased_bridges=" << c.n_unphased
-            << "\n" << seq << "\n";
+            << "\n" << (loc_strand[c.lid] < 0 ? revcomp_str(seq) : seq) << "\n";
     }
     stats.n_transcripts = tx_id;
     log_stage("Pass 6 solve & write", static_cast<uint64_t>(tx_id));
