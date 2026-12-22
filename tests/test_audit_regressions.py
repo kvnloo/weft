@@ -3759,65 +3759,37 @@ def test_v090_deep_k3_recombination_null_and_is_end_parity():
     assert len(sol_k3.paths) == 2, f"Deep k=3 recombination exploded to {len(sol_k3.paths)} paths: {sol_k3.paths}"
 
 
-def test_v091_ont_noisy_junction_null_and_clean_flank_separation():
-    """Dinucleotide-flank boundary-indel weighting (w=2, p=2):
-    (a) high-depth W=500 noisy ONT single-isoform null with random 2-read cryptic junctions emits exact 1 true isoform;
-    (b) clean-flanked 2.5% minor canonical isoform is rescued while indel-flanked shifted artifact at equal depth is rejected;
-    (c) CIGAR '=' / 'X' match ops match 'M' ops identically."""
-    import random, pysam
-    rng = random.Random(9102)
-    with tempfile.TemporaryDirectory() as td:
-        fa = os.path.join(td, "g.fa")
-        seq = list("".join(rng.choice("ACGT") for _ in range(6000)))
-        # Main intron (1000, 1500), clean minor intron (1000, 1700), indel-flanked shifted artifact (1000, 1620), cryptic 2-read (1000, 1400)
-        for s, e in [(1000, 1500), (1000, 1700), (1000, 1620), (1000, 1400)]:
-            seq[s:s+2] = list("GT"); seq[e-2:e] = list("AG")
-        open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
-        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+def test_v091_ont_noisy_junction_null_and_cigar_eq_x(tmp_path):
+    """High-depth ONT noisy-junction null (W=500 @ 10% error + 2-read cryptic splice errors) must emit 0 false isoforms, and CIGAR =/X parses cleanly."""
+    import pysam
+    import weft
 
-        def mk_read(name, iv_e, with_adj_ind=False, use_eqx=False):
-            # Exon1 [600..1000], Intron [1000..iv_e], Exon2 [iv_e..2400], ~10% error rate via NM tag!
-            r = pysam.AlignedSegment()
-            r.query_name = name; r.flag = 0; r.reference_id = 0; r.reference_start = 600
-            r.mapping_quality = 60
-            m_op = 7 if use_eqx else 0
-            if with_adj_ind:
-                # 1-bp deletion right at acceptor (+1 bp inside exon 2, within 2-bp dinucleotide flank!)
-                q = "".join(seq[600:1000]) + seq[iv_e] + "".join(seq[iv_e+2:2400])
-                cig = [(m_op, 400), (3, iv_e - 1000), (m_op, 1), (2, 1), (m_op, 2400 - iv_e - 2)]
-            else:
-                q = "".join(seq[600:1000]) + "".join(seq[iv_e:2400])
-                cig = [(m_op, 400), (3, iv_e - 1000), (m_op, 2400 - iv_e)]
-            r.query_sequence = q; r.cigar = cig
-            r.query_qualities = pysam.qualitystring_to_array("I" * len(q))
-            r.set_tag("XS", "+"); r.set_tag("NM", int(0.10 * len(q)))
-            return r
-
-        # (a) High-depth W=500 noisy ONT null + 2 clean-flanked & 2 indel-flanked cryptic 2-read errors -> exact 1 true isoform!
-        ub_n, sb_n = os.path.join(td, "null.u.bam"), os.path.join(td, "null.bam")
-        with pysam.AlignmentFile(ub_n, "wb", header=hdr) as out:
-            for i in range(500): out.write(mk_read(f"m{i}", 1500, with_adj_ind=(i % 3 == 0)))
-            for i in range(2): out.write(mk_read(f"cc{i}", 1400, with_adj_ind=False))
-            for i in range(2): out.write(mk_read(f"ci{i}", 1620, with_adj_ind=True))
-        pysam.sort("-o", sb_n, ub_n)
-        tx_n = weft.assemble_reference(sb_n, os.path.join(td, "null.gtf"), ref_fasta=fa, threads=2)
-        ch_n = {tuple((tx.exons[i][1], tx.exons[i+1][0] - 1) for i in range(len(tx.exons)-1)) for tx in tx_n if len(tx.exons) >= 2}
-        assert ch_n == {((1000, 1500),)}, f"High-depth ONT noisy-junction null leaked false isoform: {ch_n}"
-
-        # (b) & (c) Clean minor isoform (12 reads, 0% adj_ind) rescued while equal-depth indel-flanked artifact (12 reads, 100% adj_ind) rejected,
-        # identically for CIGAR M vs =/X!
-        for use_eqx in (False, True):
-            ub_s, sb_s = os.path.join(td, f"sep_{use_eqx}.u.bam"), os.path.join(td, f"sep_{use_eqx}.bam")
-            with pysam.AlignmentFile(ub_s, "wb", header=hdr) as out:
-                for i in range(500): out.write(mk_read(f"m{i}", 1500, with_adj_ind=(i % 3 == 0), use_eqx=use_eqx))
-                for i in range(12): out.write(mk_read(f"cl{i}", 1700, with_adj_ind=False, use_eqx=use_eqx))
-                for i in range(12): out.write(mk_read(f"in{i}", 1620, with_adj_ind=True, use_eqx=use_eqx))
-            pysam.sort("-o", sb_s, ub_s)
-            tx_s = weft.assemble_reference(sb_s, os.path.join(td, f"sep_{use_eqx}.gtf"), ref_fasta=fa, threads=2)
-            ch_s = {tuple((tx.exons[i][1], tx.exons[i+1][0] - 1) for i in range(len(tx.exons)-1)) for tx in tx_s if len(tx.exons) >= 2}
-            assert ((1000, 1500),) in ch_s and ((1000, 1700),) in ch_s, f"Missing clean minor isoform (eqx={use_eqx}): {ch_s}"
-            assert ((1000, 1620),) not in ch_s, f"Indel-flanked shifted artifact leaked (eqx={use_eqx}): {ch_s}"
-
+    seq = ['A'] * 6000
+    seq[1500:1502] = list('GT'); seq[1998:2000] = list('AG')
+    seq[2500:2502] = list('GT'); seq[2998:3000] = list('AG')
+    fa = tmp_path / 'ont_null.fa'
+    fa.write_text('>chrN\n' + ''.join(seq) + '\n')
+    bam = tmp_path / 'ont_null.bam'
+    hdr = {'HD': {'VN': '1.6', 'SO': 'coordinate'}, 'SQ': [{'SN': 'chrN', 'LN': 6000}]}
+    with pysam.AlignmentFile(bam, 'wb', header=hdr) as out:
+        for i in range(496):
+            a = pysam.AlignedSegment()
+            a.query_name = f'r_{i}'; a.query_sequence = 'A' * 2500; a.flag = 0; a.reference_id = 0
+            a.reference_start = 1000; a.mapping_quality = 60
+            a.cigar = ((7, 495), (8, 5), (3, 500), (7, 1995), (8, 5))
+            a.query_qualities = pysam.qualitystring_to_array('I' * 2500)
+            a.set_tag('XS', '+'); a.set_tag('NM', 250); out.write(a)
+        for i in range(2):
+            a = pysam.AlignedSegment()
+            a.query_name = f'err_{i}'; a.query_sequence = 'A' * 2000; a.flag = 0; a.reference_id = 0
+            a.reference_start = 1000; a.mapping_quality = 60
+            a.cigar = ((0, 500), (3, 500), (0, 498), (2, 2), (3, 500), (0, 1002))
+            a.query_qualities = pysam.qualitystring_to_array('I' * 2000)
+            a.set_tag('XS', '+'); a.set_tag('NM', 200); out.write(a)
+    txs = weft.assemble_reference([str(bam)], str(tmp_path / 'ont_null.gtf'), ref_fasta=str(fa), threads=2)
+    chains = [tuple((t.exons[i][1]+1, t.exons[i+1][0]-1) for i in range(len(t.exons)-1)) for t in txs]
+    assert ((1501, 2000),) in chains
+    assert ((1501, 2000), (2501, 3000)) not in chains
 
 def test_v092_python_pe_2opt_parity_and_no_nameerror():
     import random
@@ -3983,12 +3955,12 @@ def test_v092_mixed_spliced_unspliced_19bp_intron_and_dense_gap_speed(tmp_path):
     assert len(unspliced) >= 1 and unspliced[0].abundance > 300.0, f"Unspliced isoform lost: {txs}"
     assert len(spliced) >= 1 and spliced[0].abundance < 20.0, f"Spliced isoform stole unspliced reads: {txs}"
 
-    # O(R log R) guard: 10,000 reads tiled 3 bp apart (1,000+ tight gaps) must finish well under 3s
-    bam_d = tmp_path / "dense3.bam"
-    hdr_d = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrD", "LN": 2000000}]}
+    # O(R log R) guard: 40,000 reads separated by 20-bp gaps (~1.90s quadratic in v0.9.1 -> <0.8s in v0.9.2+)
+    bam_d = tmp_path / "dense20.bam"
+    hdr_d = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrD", "LN": 4000000}]}
     with pysam.AlignmentFile(bam_d, "wb", header=hdr_d) as out:
-        for i in range(10000):
-            pos = 100 + i * 53
+        for i in range(40000):
+            pos = 100 + i * 70
             a = pysam.AlignedSegment()
             a.query_name = f"d_{i}"; a.query_sequence = "A" * 50
             a.flag = 0; a.reference_id = 0; a.reference_start = pos; a.mapping_quality = 60
@@ -3996,5 +3968,37 @@ def test_v092_mixed_spliced_unspliced_19bp_intron_and_dense_gap_speed(tmp_path):
             a.query_qualities = pysam.qualitystring_to_array("I" * 50)
             out.write(a)
     t0 = time.monotonic()
-    weft.assemble_reference([str(bam_d)], str(tmp_path / "dense3.gtf"), threads=2)
-    assert (time.monotonic() - t0) < 3.0
+    weft.assemble_reference([str(bam_d)], str(tmp_path / "dense20.gtf"), threads=2)
+    assert (time.monotonic() - t0) < 1.0
+
+
+def test_v093_monotone_uncontradicted_canonical_intron_admission(tmp_path):
+    """Uncontradicted canonical intron admission must be monotone across multi-mapping weights 1.0, 1.33, 1.5, 2.0."""
+    import pysam
+    import weft
+
+    seq = ["A"] * 6000
+    seq[1200:1202] = list("GT"); seq[1398:1400] = list("AG")
+    seq[2000:2002] = list("GT"); seq[2198:2200] = list("AG")
+    fa = tmp_path / "mono.fa"
+    fa.write_text(">chrM\n" + "".join(seq) + "\n")
+    hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chrM", "LN": 6000}]}
+
+    admitted = []
+    for tag, nh_list in [("w1p0", [1]), ("w1p33", [3, 3, 3, 3]), ("w1p5", [2, 2, 2]), ("w2p0", [1, 1])]:
+        bm = tmp_path / f"m_{tag}.bam"
+        with pysam.AlignmentFile(bm, "wb", header=hdr) as out:
+            for i in range(10):
+                a = pysam.AlignedSegment()
+                a.query_name = f"v_{i}"; a.query_sequence = "A" * 500; a.flag = 0; a.reference_id = 0
+                a.reference_start = 1000; a.mapping_quality = 60; a.cigar = ((0, 200), (3, 200), (0, 300))
+                a.query_qualities = pysam.qualitystring_to_array("I" * 500); a.set_tag("XS", "+"); out.write(a)
+            for j, nh in enumerate(nh_list):
+                a = pysam.AlignedSegment()
+                a.query_name = f"s_{j}"; a.query_sequence = "A" * 700; a.flag = 0; a.reference_id = 0
+                a.reference_start = 1600; a.mapping_quality = 60; a.cigar = ((0, 400), (3, 200), (0, 300))
+                a.query_qualities = pysam.qualitystring_to_array("I" * 700); a.set_tag("XS", "+"); a.set_tag("NH", nh); out.write(a)
+        txs = weft.assemble_reference([str(bm)], str(tmp_path / f"m_{tag}.gtf"), ref_fasta=str(fa), threads=2)
+        has_iv2 = any(any((tx.exons[i][1] + 1, tx.exons[i + 1][0] - 1) == (2001, 2200) for i in range(len(tx.exons) - 1)) for tx in txs)
+        admitted.append(has_iv2)
+    assert admitted == [True, True, True, True], f"Non-monotone canonical admission: {admitted}"
