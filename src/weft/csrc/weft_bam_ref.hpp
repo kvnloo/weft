@@ -1997,8 +1997,10 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
         comp_bounds.push_back({cs, ce});
     }
 
+    bool is_unstranded_lib = (cal.se_mode == 3 && cal.pe_mode == 3);
     if (comps.size() <= 1) {
-        return assemble_component_ref_cpp(chrom, strand, base_locus_idx, reads, chrom_seq, cal, guide, use_umi, valid_introns, raw_to_snapped, intron_cnts);
+        char eff_st = (is_unstranded_lib && valid_introns.empty()) ? '.' : strand;
+        return assemble_component_ref_cpp(chrom, eff_st, base_locus_idx, reads, chrom_seq, cal, guide, use_umi, valid_introns, raw_to_snapped, intron_cnts);
     }
 
     std::vector<RefAssembledTx> all_out;
@@ -2014,7 +2016,8 @@ static std::vector<RefAssembledTx> process_raw_bundle_cpp(
                 if (cit != intron_cnts.end()) sub_ic[*it] = cit->second;
             }
         }
-        auto sub_txs = assemble_component_ref_cpp(chrom, strand, base_locus_idx, comps[ci], chrom_seq, cal, guide, use_umi, sub_vi, raw_to_snapped, sub_ic, true, c_min, c_max);
+        char eff_st = (is_unstranded_lib && sub_vi.empty()) ? '.' : strand;
+        auto sub_txs = assemble_component_ref_cpp(chrom, eff_st, base_locus_idx, comps[ci], chrom_seq, cal, guide, use_umi, sub_vi, raw_to_snapped, sub_ic, true, c_min, c_max);
         for (auto& stx : sub_txs) { stx.gene_id += "c" + std::to_string(ci + 1); }
         for (auto& t : sub_txs) all_out.push_back(std::move(t));
     }
@@ -2097,27 +2100,38 @@ static int run_ref_bam_pipeline(
     uint64_t est_loci_cnt = 0;
     bool any_bam_unsorted = false;
 
-    std::unordered_map<int32_t, std::map<std::pair<int32_t, int32_t>, int>> sampled_juncs;
+    std::map<std::string, std::map<std::pair<int32_t, int32_t>, int>> sampled_juncs;
 
     std::vector<std::pair<double, double>> p1_iv_us;  // (u_base_depth, s_spliced)
-    double p1_err_num = 0.0, p1_err_den = 0.0;
+    std::vector<double> bam_err_num(bam_paths.size(), 0.0), bam_err_den(bam_paths.size(), 0.0);
+    std::vector<uint64_t> bam_n_reads(bam_paths.size(), 0ULL), bam_content_hash(bam_paths.size(), 0ULL);
+    std::vector<std::vector<std::string>> per_bam_ref_names(bam_paths.size());
+    std::vector<std::vector<int32_t>> per_bam_ref_lens(bam_paths.size());
+    std::vector<std::vector<uint8_t>> per_bam_has_reads(bam_paths.size());
+    auto splitmix64 = [](uint64_t x) -> uint64_t {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+    auto fnv1a_str = [](const std::string& s) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+        return h;
+    };
+
     for (size_t bi = 0; bi < bam_paths.size(); ++bi) {
         StreamingBamReader sr;
         int rc = 0;
         if (!sr.open(bam_paths[bi], rc)) return rc;
-        bam_l2g[bi].resize(sr.ref_names.size(), -1);
+        per_bam_ref_names[bi] = sr.ref_names;
+        per_bam_ref_lens[bi] = sr.ref_lens;
+        per_bam_has_reads[bi].assign(sr.ref_names.size(), 0u);
+        std::vector<int32_t> local_l2g(sr.ref_names.size());
+        std::vector<uint64_t> local_ref_hash(sr.ref_names.size());
         for (size_t i = 0; i < sr.ref_names.size(); ++i) {
-            auto it = ref_map.find(sr.ref_names[i]);
-            int32_t gid = -1;
-            if (it == ref_map.end()) {
-                gid = static_cast<int32_t>(ref_names.size());
-                ref_map[sr.ref_names[i]] = gid;
-                ref_names.push_back(sr.ref_names[i]);
-                ref_lens.push_back(sr.ref_lens[i]);
-            } else {
-                gid = it->second;
-            }
-            bam_l2g[bi][i] = gid;
+            local_l2g[i] = static_cast<int32_t>(i);
+            local_ref_hash[i] = fnv1a_str(sr.ref_names[i]);
         }
 
         BamReadRec rec;
@@ -2127,11 +2141,13 @@ static int run_ref_bam_pipeline(
         std::vector<uint32_t> chrom_bins, chrom_bins_fwd, chrom_bins_rev;
         std::vector<uint8_t> chrom_smask;
         std::string active_fa_chrom, active_fa_seq;
+        int32_t cached_jm_cid = -1;
+        std::map<std::pair<int32_t, int32_t>, int>* cached_jm = nullptr;
 
         auto ensure_chrom_bins = [&](int32_t rid) {
             if (rid == active_bin_cid) return;
             if (active_bin_cid >= 0 && !chrom_bins.empty()) {
-                const std::string& cn = ref_names[active_bin_cid];
+                const std::string& cn = sr.ref_names[active_bin_cid];
                 auto& dstb = cal.bins_by_chrom[cn];
                 if (dstb.size() < chrom_bins.size()) dstb.resize(chrom_bins.size(), 0u);
                 for (size_t bi2 = 0; bi2 < chrom_bins.size(); ++bi2) dstb[bi2] += chrom_bins[bi2];
@@ -2147,8 +2163,8 @@ static int run_ref_bam_pipeline(
             }
             chrom_bins.clear(); chrom_bins_fwd.clear(); chrom_bins_rev.clear(); chrom_smask.clear();
             active_bin_cid = rid;
-            if (rid >= 0 && static_cast<size_t>(rid) < ref_lens.size() && ref_lens[rid] > 0) {
-                size_t nb = static_cast<size_t>((ref_lens[rid] + 999) / 1000);
+            if (rid >= 0 && static_cast<size_t>(rid) < sr.ref_lens.size() && sr.ref_lens[rid] > 0) {
+                size_t nb = static_cast<size_t>((sr.ref_lens[rid] + 999) / 1000);
                 chrom_bins.assign(nb, 0u);
                 chrom_bins_fwd.assign(nb, 0u);
                 chrom_bins_rev.assign(nb, 0u);
@@ -2213,7 +2229,16 @@ static int run_ref_bam_pipeline(
             p1_ex_spans.clear();
         };
 
-        while (sr.next_read(rec, bam_l2g[bi], umi_tag, cb_tag, nullptr, nullptr)) {
+        while (sr.next_read(rec, local_l2g, umi_tag, cb_tag, nullptr, nullptr)) {
+            ++bam_n_reads[bi];
+            if (rec.ref_id >= 0 && static_cast<size_t>(rec.ref_id) < per_bam_has_reads[bi].size()) per_bam_has_reads[bi][rec.ref_id] = 1u;
+            {
+                uint64_t rh = local_ref_hash[rec.ref_id];
+                rh = splitmix64(rh ^ (static_cast<uint64_t>(static_cast<uint32_t>(rec.start)) << 32) ^ static_cast<uint32_t>(rec.end));
+                rh = splitmix64(rh ^ (static_cast<uint64_t>(rec.flag) << 16) ^ static_cast<uint64_t>(rec.introns.size()));
+                if (!rec.introns.empty()) rh = splitmix64(rh ^ (static_cast<uint64_t>(static_cast<uint32_t>(rec.introns[0].first)) << 32) ^ static_cast<uint32_t>(rec.introns[0].second));
+                bam_content_hash[bi] += rh;
+            }
             if (rec.ref_id < prev_cid || (rec.ref_id == prev_cid && rec.bam_pos < prev_start)) {
                 any_bam_unsorted = true;
             }
@@ -2234,7 +2259,7 @@ static int run_ref_bam_pipeline(
                 abp += (ex.second - ex.first);
                 if (ex.second - ex.first >= 16) p1_ex_spans.push_back(ex);
             }
-            if (abp > 0) { p1_err_num += static_cast<double>(rec.err_rate) * static_cast<double>(abp); p1_err_den += static_cast<double>(abp); }
+            if (abp > 0) { bam_err_num[bi] += static_cast<double>(rec.err_rate) * static_cast<double>(abp); bam_err_den[bi] += static_cast<double>(abp); }
             for (const auto& iv : rec.introns) ++p1_iv_sp[iv];
             len_hist.add(abp);
             if (bi < n_bams_cap) {
@@ -2269,14 +2294,18 @@ static int run_ref_bam_pipeline(
                     }
                 }
                 {
-                    auto& jm = sampled_juncs[rec.ref_id];
+                    if (rec.ref_id != cached_jm_cid) {
+                        cached_jm_cid = rec.ref_id;
+                        cached_jm = &sampled_juncs[sr.ref_names[rec.ref_id]];
+                    }
+                    auto& jm = *cached_jm;
                     for (const auto& iv : rec.introns) {
                         jm[iv] += 1;
                     }
                 }
                 char st = rec.strand;
                 if (st == 0 && fai.loaded) {
-                    const std::string& cn = ref_names[rec.ref_id];
+                    const std::string& cn = sr.ref_names[rec.ref_id];
                     if (cn != active_fa_chrom) { fai.fetch_chrom(cn, active_fa_seq); active_fa_chrom = cn; }
                     int pv = 0, mv = 0;
                     std::string mt;
@@ -2305,6 +2334,117 @@ static int run_ref_bam_pipeline(
         if (sr.err_code != 0) return sr.err_code;
     }
     if (any_bam_unsorted) return -8;
+
+    // Order-invariant canonical BAM permutation from Pass-1 alignment content (filename-independent):
+    // ensures identical channel_id numbering, ch_models, ref_names, FP accumulation order, and Pass-2 merge
+    // for every permutation of input BAM arguments (e.g., [PE, dRNA] == [dRNA, PE]).
+    std::vector<size_t> bam_perm(bam_paths.size());
+    std::iota(bam_perm.begin(), bam_perm.end(), 0);
+    if (bam_paths.size() > 1) {
+        auto bam_sig = [&](size_t bi) {
+            int32_t se_med = (bi < n_bams_cap && se_len_hist[bi].total > 0) ? se_len_hist[bi].quantile(0.5) : 0;
+            int32_t pe_med = (bi < n_bams_cap && pe_len_hist[bi].total > 0) ? pe_len_hist[bi].quantile(0.5) : 0;
+            uint64_t pe_tot = (bi < n_bams_cap) ? pe_len_hist[bi].total : 0ULL;
+            return std::make_tuple(se_med, pe_med, bam_n_reads[bi], pe_tot, bam_content_hash[bi]);
+        };
+        std::sort(bam_perm.begin(), bam_perm.end(), [&](size_t a, size_t b) {
+            auto sa = bam_sig(a), sb = bam_sig(b);
+            if (sa != sb) return sa < sb;
+            return a < b;
+        });
+    }
+    double p1_err_num = 0.0, p1_err_den = 0.0;
+    for (size_t cbi = 0; cbi < bam_paths.size(); ++cbi) {
+        size_t orig_bi = bam_perm[cbi];
+        p1_err_num += bam_err_num[orig_bi];
+        p1_err_den += bam_err_den[orig_bi];
+    }
+    if (bam_paths.size() == 1) {
+        const auto& rnames = per_bam_ref_names[0];
+        const auto& rlens = per_bam_ref_lens[0];
+        bam_l2g[0].resize(rnames.size(), -1);
+        for (size_t i = 0; i < rnames.size(); ++i) {
+            int32_t gid = static_cast<int32_t>(ref_names.size());
+            ref_map[rnames[i]] = gid;
+            ref_names.push_back(rnames[i]);
+            ref_lens.push_back(rlens[i]);
+            bam_l2g[0][i] = gid;
+        }
+    } else {
+        // Order-invariant Kahn topological sort over aligned contigs across all input BAMs:
+        // produces a single CLI-order-independent global contig order monotone for every BAM
+        // whenever a common ordering exists (e.g., [chr1, chr2] + [chr1, chr1_alt, chr2]),
+        // and returns -8 only on a genuine cross-BAM contig ordering cycle.
+        std::map<std::string, int32_t> all_len_by_sn;
+        std::set<std::string> used_sns;
+        std::map<std::string, std::set<std::string>> topo_adj;
+        std::map<std::string, int> topo_indeg;
+        for (size_t cbi = 0; cbi < bam_paths.size(); ++cbi) {
+            size_t orig_bi = bam_perm[cbi];
+            const auto& rnames = per_bam_ref_names[orig_bi];
+            const auto& rlens = per_bam_ref_lens[orig_bi];
+            std::string prev_used;
+            for (size_t i = 0; i < rnames.size(); ++i) {
+                if (!all_len_by_sn.count(rnames[i])) all_len_by_sn[rnames[i]] = rlens[i];
+                if (per_bam_has_reads[orig_bi][i]) {
+                    used_sns.insert(rnames[i]);
+                    topo_indeg.try_emplace(rnames[i], 0);
+                    if (!prev_used.empty() && prev_used != rnames[i]) {
+                        if (topo_adj[prev_used].insert(rnames[i]).second) {
+                            ++topo_indeg[rnames[i]];
+                        }
+                    }
+                    prev_used = rnames[i];
+                }
+            }
+        }
+        std::priority_queue<std::string, std::vector<std::string>, std::greater<std::string>> ready;
+        for (const auto& kv : topo_indeg) {
+            if (kv.second == 0) ready.push(kv.first);
+        }
+        std::vector<std::string> topo_used;
+        topo_used.reserve(used_sns.size());
+        while (!ready.empty()) {
+            std::string u = ready.top();
+            ready.pop();
+            topo_used.push_back(u);
+            auto ait = topo_adj.find(u);
+            if (ait != topo_adj.end()) {
+                for (const auto& v : ait->second) {
+                    if (--topo_indeg[v] == 0) ready.push(v);
+                }
+            }
+        }
+        if (topo_used.size() != used_sns.size()) return -8;
+        for (const auto& sn : topo_used) {
+            int32_t gid = static_cast<int32_t>(ref_names.size());
+            ref_map[sn] = gid;
+            ref_names.push_back(sn);
+            ref_lens.push_back(all_len_by_sn[sn]);
+        }
+        for (const auto& kv : all_len_by_sn) {
+            if (!ref_map.count(kv.first)) {
+                int32_t gid = static_cast<int32_t>(ref_names.size());
+                ref_map[kv.first] = gid;
+                ref_names.push_back(kv.first);
+                ref_lens.push_back(kv.second);
+            }
+        }
+        for (size_t cbi = 0; cbi < bam_paths.size(); ++cbi) {
+            size_t orig_bi = bam_perm[cbi];
+            const auto& rnames = per_bam_ref_names[orig_bi];
+            bam_l2g[orig_bi].resize(rnames.size(), -1);
+            int32_t prev_used_gid = -1;
+            for (size_t i = 0; i < rnames.size(); ++i) {
+                int32_t gid = ref_map[rnames[i]];
+                bam_l2g[orig_bi][i] = gid;
+                if (per_bam_has_reads[orig_bi][i]) {
+                    if (gid < prev_used_gid) return -8;
+                    prev_used_gid = gid;
+                }
+            }
+        }
+    }
 
     if (stranded_mode == 1) cal.se_mode = cal.pe_mode = 1;
     else if (stranded_mode == 2) cal.se_mode = cal.pe_mode = 2;
@@ -2346,14 +2486,20 @@ static int run_ref_bam_pipeline(
         return out;
     };
     cal.ch_models.resize(n_bams_cap * 2);
-    for (size_t bi = 0; bi < n_bams_cap; ++bi) {
-        auto sb = make_qbins(se_len_hist[bi], cal.med_read_len_bp);
-        double r_med = (se_len_hist[bi].total == 0) ? cal.med_read_len_bp : static_cast<double>(se_len_hist[bi].quantile(0.5));
-        cal.ch_models[2 * bi] = {sb, r_med};
-        if (pe_len_hist[bi].total >= 10) {
-            cal.ch_models[2 * bi + 1] = {make_qbins(pe_len_hist[bi], 2.0 * r_med), r_med};
+    for (size_t cbi = 0; cbi < n_bams_cap; ++cbi) {
+        size_t orig_bi = bam_perm[cbi];
+        if (orig_bi < n_bams_cap) {
+            auto sb = make_qbins(se_len_hist[orig_bi], cal.med_read_len_bp);
+            double r_med = (se_len_hist[orig_bi].total == 0) ? cal.med_read_len_bp : static_cast<double>(se_len_hist[orig_bi].quantile(0.5));
+            cal.ch_models[2 * cbi] = {sb, r_med};
+            if (pe_len_hist[orig_bi].total >= 10) {
+                cal.ch_models[2 * cbi + 1] = {make_qbins(pe_len_hist[orig_bi], 2.0 * r_med), r_med};
+            } else {
+                cal.ch_models[2 * cbi + 1] = {{{std::max(r_med + 20.0, 2.0 * r_med), 1.0}}, r_med};
+            }
         } else {
-            cal.ch_models[2 * bi + 1] = {{{std::max(r_med + 20.0, 2.0 * r_med), 1.0}}, r_med};
+            cal.ch_models[2 * cbi] = {{{cal.med_read_len_bp, 1.0}}, cal.med_read_len_bp};
+            cal.ch_models[2 * cbi + 1] = {{{std::max(cal.med_read_len_bp + 20.0, 2.0 * cal.med_read_len_bp), 1.0}}, cal.med_read_len_bp};
         }
     }
 
@@ -2441,8 +2587,7 @@ static int run_ref_bam_pipeline(
 
     if (fai.loaded && !sampled_juncs.empty()) {
         std::string cseq, m_fwd, m_rev;
-        for (const auto& [cid, jmap] : sampled_juncs) {
-            const std::string& cn = ref_names[cid];
+        for (const auto& [cn, jmap] : sampled_juncs) {
             if (!fai.fetch_chrom(cn, cseq)) continue;
             for (const auto& [iv, cnt] : jmap) {
                 if (cnt < 2) continue;
@@ -2710,9 +2855,10 @@ static int run_ref_bam_pipeline(
         std::vector<BamReadRec> heads(bam_paths.size());
         std::vector<bool> alive(bam_paths.size(), false);
         for (size_t bi = 0; bi < bam_paths.size(); ++bi) {
+            size_t orig_bi = bam_perm[bi];
             int rc = 0;
-            if (!readers[bi].open(bam_paths[bi], rc)) return rc;
-            alive[bi] = readers[bi].next_read(heads[bi], bam_l2g[bi], umi_tag, cb_tag,
+            if (!readers[bi].open(bam_paths[orig_bi], rc)) return rc;
+            alive[bi] = readers[bi].next_read(heads[bi], bam_l2g[orig_bi], umi_tag, cb_tag,
                                               need_cells ? &cb_intern : nullptr,
                                               need_cells ? &cb_names : nullptr);
             if (readers[bi].err_code != 0) return readers[bi].err_code;
@@ -2738,7 +2884,7 @@ static int run_ref_bam_pipeline(
             BamReadRec rec = std::move(heads[bi]);
             rec.bam_idx = static_cast<uint8_t>(std::min<size_t>(bi, 126));
             if (bi > 0 && rec.qname_hash != 0) rec.qname_hash ^= static_cast<uint64_t>(bi) * 0x9e3779b97f4a7c15ULL;
-            alive[bi] = readers[bi].next_read(heads[bi], bam_l2g[bi], umi_tag, cb_tag,
+            alive[bi] = readers[bi].next_read(heads[bi], bam_l2g[bam_perm[bi]], umi_tag, cb_tag,
                                               need_cells ? &cb_intern : nullptr,
                                               need_cells ? &cb_names : nullptr);
             if (readers[bi].err_code != 0) return readers[bi].err_code;
@@ -2770,6 +2916,81 @@ static int run_ref_bam_pipeline(
         }
         if (!batch_reads.empty() && active_cid >= 0)
             solve_chrom_batch(active_cid, active_fa_ptr, batch_reads, global_locus_counter);
+    }
+
+    // In strictly unstranded libraries, suppress unstranded single-exon shadows overlapping called multi-exon exons
+    // and deduplicate overlapping '.' single-exon calls produced when phantom +/- bundles both lose their introns.
+    if (cal.se_mode == 3 && cal.pe_mode == 3 && !all_txs.empty()) {
+        std::unordered_map<std::string, std::vector<std::pair<int32_t, int32_t>>> me_exons_by_ch;
+        for (const auto& tx : all_txs) {
+            if (tx.exons.size() >= 2) {
+                auto& v = me_exons_by_ch[tx.chrom];
+                for (const auto& ex : tx.exons) v.push_back(ex);
+            }
+        }
+        std::unordered_map<std::string, std::vector<int32_t>> me_pref_max;
+        for (auto& kv : me_exons_by_ch) {
+            auto& v = kv.second;
+            std::sort(v.begin(), v.end());
+            auto& pm = me_pref_max[kv.first];
+            pm.resize(v.size());
+            int32_t mx = INT32_MIN;
+            for (size_t i = 0; i < v.size(); ++i) { mx = std::max(mx, v[i].second); pm[i] = mx; }
+        }
+        auto overlaps_me_exon = [&](const std::string& ch, int32_t s, int32_t e) -> bool {
+            auto it = me_exons_by_ch.find(ch);
+            if (it == me_exons_by_ch.end() || it->second.empty()) return false;
+            const auto& v = it->second;
+            const auto& pm = me_pref_max[ch];
+            auto ub = std::upper_bound(v.begin(), v.end(), std::make_pair(e, INT32_MAX));
+            if (ub == v.begin()) return false;
+            size_t idx = static_cast<size_t>(ub - v.begin()) - 1;
+            return pm[idx] >= s;
+        };
+        std::vector<uint8_t> keep(all_txs.size(), 1);
+        std::vector<size_t> se_dot_idxs;
+        for (size_t i = 0; i < all_txs.size(); ++i) {
+            const auto& tx = all_txs[i];
+            if (tx.exons.size() == 1 && tx.strand == '.') {
+                if (overlaps_me_exon(tx.chrom, tx.exons[0].first, tx.exons[0].second)) {
+                    keep[i] = 0;
+                } else {
+                    se_dot_idxs.push_back(i);
+                }
+            }
+        }
+        // Deduplicate overlapping '.' single-exon calls (e.g., paired phantom +/- copies of identical unstranded reads)
+        std::sort(se_dot_idxs.begin(), se_dot_idxs.end(), [&](size_t a, size_t b) {
+            if (all_txs[a].abundance != all_txs[b].abundance) return all_txs[a].abundance > all_txs[b].abundance;
+            int32_t la = all_txs[a].exons[0].second - all_txs[a].exons[0].first;
+            int32_t lb = all_txs[b].exons[0].second - all_txs[b].exons[0].first;
+            if (la != lb) return la > lb;
+            if (all_txs[a].chrom != all_txs[b].chrom) return all_txs[a].chrom < all_txs[b].chrom;
+            if (all_txs[a].exons[0].first != all_txs[b].exons[0].first) return all_txs[a].exons[0].first < all_txs[b].exons[0].first;
+            return all_txs[a].exons[0].second < all_txs[b].exons[0].second;
+        });
+        // O(N log N) disjoint-interval deduplication via std::set keyed by (start, end)
+        std::unordered_map<std::string, std::set<std::pair<int32_t, int32_t>>> kept_se_by_ch;
+        for (size_t idx : se_dot_idxs) {
+            const auto& tx = all_txs[idx];
+            auto& ks = kept_se_by_ch[tx.chrom];
+            int32_t s = tx.exons[0].first, e = tx.exons[0].second;
+            auto it = ks.lower_bound({s, INT32_MIN});
+            bool dup = false;
+            if (it != ks.end() && it->first <= e) dup = true;
+            if (!dup && it != ks.begin()) {
+                auto pit = std::prev(it);
+                if (pit->second >= s) dup = true;
+            }
+            if (dup) keep[idx] = 0;
+            else ks.insert({s, e});
+        }
+        std::vector<RefAssembledTx> filt;
+        filt.reserve(all_txs.size());
+        for (size_t i = 0; i < all_txs.size(); ++i) {
+            if (keep[i]) filt.push_back(std::move(all_txs[i]));
+        }
+        all_txs = std::move(filt);
     }
 
     // Assign strictly unique sequential per-chromosome gene_id / transcript_id (zero collision across split loci)

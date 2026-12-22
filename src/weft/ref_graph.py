@@ -200,12 +200,13 @@ def assemble_reference(
             with tempfile.TemporaryDirectory() as sort_td:
                 global_rank: Dict[str, int] = {}
                 if len(eff_bams) > 1:
+                    all_sns = set()
                     for bp in eff_bams:
                         with pysam.AlignmentFile(bp, "rb", check_sq=False) as fin:
                             for sq in fin.header.to_dict().get("SQ", []):
-                                sn = sq["SN"]
-                                if sn not in global_rank:
-                                    global_rank[sn] = len(global_rank)
+                                all_sns.add(sq["SN"])
+                    for idx_sn, sn in enumerate(sorted(all_sns)):
+                        global_rank[sn] = idx_sn
 
                 sorted_bams = []
                 sort_threads = str(max(1, threads if threads > 0 else 4))

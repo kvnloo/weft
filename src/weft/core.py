@@ -887,6 +887,17 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
     theta = np.zeros(0)
     th0 = null_th0
 
+    has_pe_locus = any(m.mate_path is not None and len(m.mate_path) > 0 for m in classes)
+    max_ch_bin_bp = max((float(fl) for fl, w in bins_inf if w > 0.0), default=0.0)
+    obs_full_me_paths = {m.path for m in classes if len(m.path) >= 2 and m.path[0] in dag.start_nodes and m.path[-1] in dag.end_nodes}
+    def _lr_chain_supported(p: Tuple[int, ...]) -> bool:
+        if dag.k_overlap > 0 or has_pe_locus or not obs_full_me_paths or len(p) < 2:
+            return True
+        if p in obs_full_me_paths:
+            return True
+        Lp = sum(float(dag.lengths[v]) for v in p)
+        return (Lp > max_ch_bin_bp)
+
     for _ in range(256):
         lam = np.maximum(th0 * lam0 + (np.column_stack(K_cols) @ theta if K_cols else 0.0), 1e-15)
         if dag.phi_disp > 1e-6:
@@ -896,13 +907,15 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
             ratios = y / lam
         p_dp, mg = _price(ratios, active_set)
         proposals: List[Tuple[int, ...]] = []
-        if p_dp is not None and mg > -0.999:
+        dp_blocked_span = (p_dp is not None and mg > -0.999 and not _lr_chain_supported(p_dp))
+        if p_dp is not None and mg > -0.999 and not dp_blocked_span:
             proposals.append(p_dp)
         best_fl = None
         best_fl_g = 1e-6
+        min_fl_nodes = 2 if dp_blocked_span else 4
         for m in classes:
             cp = m.path
-            if len(cp) >= 4 and cp[0] in dag.start_nodes and cp[-1] in dag.end_nodes and cp not in active_set:
+            if len(cp) >= min_fl_nodes and cp[0] in dag.start_nodes and cp[-1] in dag.end_nodes and cp not in active_set:
                 col_c = _build_K(cp)
                 g_c = float(col_c @ ratios) - 1.0
                 if g_c > best_fl_g:
@@ -967,7 +980,7 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
                 if not p_suf or p_suf[-1] not in dag.end_nodes:
                     continue
                 p_flow = tuple(p_pre + p_suf)
-                if p_flow not in active_set and p_flow != p_dp and p_flow != best_fl:
+                if p_flow not in active_set and p_flow != p_dp and p_flow != best_fl and _lr_chain_supported(p_flow):
                     proposals.append(p_flow)
                     break
         if not proposals:
@@ -1045,6 +1058,8 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
                             q1, q2 = p1[:i1] + p2[i2:], p2[:i2] + p1[i1:]
                             if q1 in (p1, p2) or q1 in active_set or q2 in active_set:
                                 continue
+                            if not _lr_chain_supported(q1) or not _lr_chain_supported(q2):
+                                continue
                             has_obs_bridge = False
                             lb1, lb2 = i1, i2
                             while lb1 > 0 and lb2 > 0 and p1[lb1 - 1] == p2[lb2 - 1]:
@@ -1086,6 +1101,16 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
                         break
                 if swapped:
                     break
+
+    while dag.k_overlap == 0 and len(active_paths) > 1:
+        min_i = int(np.argmin(theta))
+        if float(theta[min_i]) >= 2.0:
+            break
+        active_set.discard(active_paths[min_i])
+        active_paths.pop(min_i)
+        K_cols.pop(min_i)
+        theta, th0 = _fit_em(K_cols)
+        cur_mdl = _mdl(active_paths, K_cols, theta, th0)
 
     delta_mdl = null_mdl - cur_mdl
     if active_paths and delta_mdl > 0.0 and dag.k_overlap == 0 and dag.bg_density_per_bp > 0.0:

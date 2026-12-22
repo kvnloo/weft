@@ -1251,6 +1251,34 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
     SubpathAutomaton aut;
     aut.build(dag, classes, eff_ch_models);
 
+    // Calibrated read-span phasing for non-PE reference loci:
+    // Reuses the library's calibrated 96.9th-percentile single-molecule span (max_ch_bin_bp) as an upper
+    // length ceiling; inactive on de novo graphs (k_overlap > 0) and on loci containing paired-end reads.
+    bool has_pe_locus = false;
+    double max_ch_bin_bp = 0.0;
+    for (const auto& cm : classes) {
+        if ((cm.channel_id % 2) == 1 || !cm.mate_path.empty()) has_pe_locus = true;
+    }
+    for (const auto& kv : eff_ch_models) {
+        for (const auto& bw : kv.second.bins) {
+            if (bw.prob > 0.0 && bw.len_bp > max_ch_bin_bp) max_ch_bin_bp = bw.len_bp;
+        }
+    }
+    std::set<std::vector<int>> obs_full_me_paths;
+    for (size_t ci = 0; ci < M; ++ci) {
+        const auto& cp = classes[ci].path;
+        if (cp.size() >= 2 && dag.is_start[cp.front()] && dag.is_end[cp.back()]) {
+            obs_full_me_paths.insert(cp);
+        }
+    }
+    auto lr_chain_supported = [&](const std::vector<int>& p) -> bool {
+        if (dag.k_overlap > 0 || has_pe_locus || obs_full_me_paths.empty() || p.size() < 2) return true;
+        if (obs_full_me_paths.count(p) > 0) return true;
+        double Lp = 0.0;
+        for (int v : p) Lp += dag.lengths[v];
+        return (Lp > max_ch_bin_bp);
+    };
+
     // Forward Dinkelbach Column Generation (self-stopping when no candidate improves MDL)
     int max_cg_steps = (dag.k_overlap > 0) ? 256 : std::max(256, 4 * dag.n_nodes);
     for (int step = 0; step < max_cg_steps; ++step) {
@@ -1273,13 +1301,15 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         // (2) Best observed full-length multi-junction (len >= 4) s->t MEU (zero suffix-truncation on 10-30 exon long reads!)
         // Evaluate exact MDL on BOTH candidates and accept whichever yields the strictly best MDL decrease!
         std::vector<std::vector<int>> proposals;
-        if (!p_dp.empty() && max_g > -0.999) proposals.push_back(p_dp);
+        bool dp_blocked_span = (!p_dp.empty() && max_g > -0.999 && !lr_chain_supported(p_dp));
+        if (!p_dp.empty() && max_g > -0.999 && !dp_blocked_span) proposals.push_back(p_dp);
 
         std::vector<int> best_fl;
         double best_fl_g = 1e-6;
+        size_t min_fl_nodes = dp_blocked_span ? 2u : 4u;
         for (size_t ci = 0; ci < M; ++ci) {
             const auto& cp = classes[ci].path;
-            if (cp.size() >= 4 && dag.is_start[cp.front()] && dag.is_end[cp.back()] && !active_set.count(cp)) {
+            if (cp.size() >= min_fl_nodes && dag.is_start[cp.front()] && dag.is_end[cp.back()] && !active_set.count(cp)) {
                 auto col_c = build_K_col(cp);
                 double dot_c = 0.0;
                 for (size_t i = 0; i < M; ++i) dot_c += col_c[i] * ratios[i];
@@ -1349,7 +1379,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                 if (p_suf.empty() || !dag.is_end[p_suf.back()]) continue;
                 std::vector<int> p_flow = p_pre;
                 p_flow.insert(p_flow.end(), p_suf.begin(), p_suf.end());
-                if (!active_set.count(p_flow) && p_flow != p_dp && p_flow != best_fl) {
+                if (!active_set.count(p_flow) && p_flow != p_dp && p_flow != best_fl && lr_chain_supported(p_flow)) {
                     proposals.push_back(std::move(p_flow));
                     break;
                 }
@@ -1484,6 +1514,7 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                         std::vector<int> q2(p2.begin(), p2.begin() + i2);
                         q2.insert(q2.end(), p1.begin() + i1, p1.end());
                         if (q1 == p1 || q1 == p2 || active_set.count(q1) || active_set.count(q2)) continue;
+                        if (!lr_chain_supported(q1) || !lr_chain_supported(q2)) continue;
 
                         bool has_obs_bridge = false;
                         int lb1 = i1, lb2 = i2;
@@ -1540,6 +1571,20 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
                 }
             }
         }
+    }
+
+    // Re-prune any < 2-molecule dust path left after 2-Opt bridge swap polishing (reference-guided BAM mode)
+    while (dag.k_overlap == 0 && active_paths.size() > 1) {
+        size_t min_i = 0;
+        for (size_t j = 1; j < active_paths.size(); ++j) {
+            if (theta[j] < theta[min_i]) min_i = j;
+        }
+        if (theta[min_i] >= 2.0) break;
+        active_set.erase(active_paths[min_i]);
+        active_paths.erase(active_paths.begin() + min_i);
+        K_cols.erase(K_cols.begin() + min_i);
+        fit_fullspace_em(K_cols, y, lam0, theta, theta0, dag.phi_disp);
+        cur_mdl = fullspace_mdl(dag, active_paths, K_cols, y, lam0, theta, theta0);
     }
 
     double delta_mdl = null_mdl - cur_mdl;
