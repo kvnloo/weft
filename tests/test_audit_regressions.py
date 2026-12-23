@@ -4583,7 +4583,8 @@ def test_v095_sr_denovo_cpp_and_python_post2opt_dust_prune_parity():
 
 @pytest.mark.parametrize("strand", ["+", "-"])
 def test_paired_umi_assembly_ignores_read_names_and_record_order(strand):
-    """Fragments sharing a (cell, UMI) with equally long paths must not be ranked by read name or tied-coordinate BAM order."""
+    """Fragments sharing a (cell, UMI) with equally long paths must not be ranked by read name, tied-coordinate BAM order,
+    contig offset or contig orientation."""
     rng = np.random.default_rng(95)
     exons = [(1000 + 600 * i, 1150 + 600 * i) for i in range(7)]
     seq = rng.choice(list("ACGT"), size=6000)
@@ -4601,50 +4602,72 @@ def test_paired_umi_assembly_ignores_read_names_and_record_order(strand):
             off += e - s
         return out
 
-    pairs = []
-    for cell in range(4):
-        for _ in range(30):
-            iso = isoforms[rng.choice(3, p=[0.5, 0.3, 0.2])]
-            umi = "".join(rng.choice(list("ACGT"), size=10))
-            for _ in range(6):
-                a = int(rng.integers(0, 150 * len(iso) - 320 + 1))
-                pairs.append((f"CELL{cell}", umi, blocks(iso, a, a + 100), blocks(iso, a + 220, a + 320), int(rng.integers(0, 3))))
+    def cohort(rng):
+        pairs = []
+        for cell in range(4):
+            for _ in range(30):
+                iso = isoforms[rng.choice(3, p=[0.5, 0.3, 0.2])]
+                umi = "".join(rng.choice(list("ACGT"), size=10))
+                for _ in range(6):
+                    a = int(rng.integers(0, 150 * len(iso) - 320 + 1))
+                    pairs.append((f"CELL{cell}", umi, blocks(iso, a, a + 100), blocks(iso, a + 220, a + 320), int(rng.integers(0, 3))))
+        return pairs
 
     with tempfile.TemporaryDirectory() as td:
-        fa = os.path.join(td, "g.fa")
-        with open(fa, "w") as f:
-            f.write(">chr1\n" + "".join(seq) + "\n")
-        hdr = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 6000}]})
+        def assemble(tag, shuffle_seed=None, pad=0, rc=False):
+            """Assemble the cohort on the contig as is, behind `pad` Ns, or reverse-complemented; report in original coordinates."""
+            contig = "N" * pad + "".join(seq)
+            size = len(contig)
+            xs = strand
+            if rc:
+                contig = contig.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+                xs = "-" if strand == "+" else "+"
 
-        def assemble(tag, shuffle_seed=None):
+            def place(bl):
+                return [(size - e, size - s) for s, e in reversed(bl)] if rc else [(s + pad, e + pad) for s, e in bl]
+
+            stem = os.path.join(td, f"{tag}{shuffle_seed}_{pad}_{rc}")  # reads are named after `tag` alone
+            fa = stem + ".fa"
+            with open(fa, "w") as f:
+                f.write(">chr1\n" + contig + "\n")
+            hdr = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": size}]})
             recs = []
             for i, (cell, umi, left, right, nm) in enumerate(pairs):
-                for bl, mate, flag in ((left, right, 0x63), (right, left, 0x93)):
+                left, right = place(left), place(right)
+                for bl, mate, flag in ((left, right, 0x53 if rc else 0x63), (right, left, 0xA3 if rc else 0x93)):
                     r = pysam.AlignedSegment(hdr)
                     r.query_name, r.flag, r.reference_id, r.mapping_quality = f"{tag}{i}", flag, 0, 60
                     r.reference_start, r.next_reference_id, r.next_reference_start = bl[0][0], 0, mate[0][0]
-                    r.query_sequence = "".join("".join(seq[s:e]) for s, e in bl)
+                    r.query_sequence = "".join(contig[s:e] for s, e in bl)
                     r.query_qualities = pysam.qualitystring_to_array("I" * 100)
                     cig = [(0, bl[0][1] - bl[0][0])]
                     for (_, p), (s, e) in zip(bl, bl[1:]):
                         cig += [(3, s - p), (0, e - s)]
                     r.cigartuples = cig
-                    for k, v in (("XS", strand), ("NM", nm), ("CB", cell), ("UB", umi)):
+                    for k, v in (("XS", xs), ("NM", nm), ("CB", cell), ("UB", umi)):
                         r.set_tag(k, v)
                     recs.append(r)
             if shuffle_seed is not None:
                 recs = [recs[i] for i in np.random.default_rng(shuffle_seed).permutation(len(recs))]
             recs.sort(key=lambda r: r.reference_start)
-            bam = os.path.join(td, f"{tag}.bam")
+            bam = stem + ".bam"
             with pysam.AlignmentFile(bam, "wb", header=hdr) as out:
                 for r in recs:
                     out.write(r)
-            txs = assemble_reference(bam, os.path.join(td, f"{tag}.gtf"), ref_fasta=fa, use_umi=True, threads=1)
-            return sorted((t.strand, tuple(t.exons), t.abundance) for t in txs)
+            txs = assemble_reference(bam, stem + ".gtf", ref_fasta=fa, use_umi=True, threads=1)
+            assert {t.strand for t in txs} == {xs}
+            back = (lambda ex: tuple((size + 1 - e, size + 1 - s) for s, e in reversed(ex))) if rc else (lambda ex: tuple((s - pad, e - pad) for s, e in ex))
+            return sorted((back(t.exons), t.abundance) for t in txs)
 
+        pairs = cohort(rng)
         base = assemble("read_")
-        chains = {tuple((p[1], n[0] - 1) for p, n in zip(ex, ex[1:])) for _, ex, _ in base}
+        chains = {tuple((p[1], n[0] - 1) for p, n in zip(ex, ex[1:])) for ex, _ in base}
         assert chains >= {tuple((p[1], n[0]) for p, n in zip(iso, iso[1:])) for iso in isoforms}
         for k in range(8):
             assert assemble(f"renamed{k}_") == base, f"renaming reads changed the paired UMI assembly (tag {k})"
-            assert assemble(f"shuffled{k}_", shuffle_seed=k) == base, f"record order changed the paired UMI assembly (seed {k})"
+            assert assemble("read_", shuffle_seed=k) == base, f"record order changed the paired UMI assembly (seed {k})"
+        for seed in range(8):
+            pairs = cohort(np.random.default_rng(seed))
+            base = assemble(f"seed{seed}_")
+            assert assemble(f"seed{seed}_", pad=1000) == base, f"a 1000 bp N prefix changed the paired UMI assembly (seed {seed})"
+            assert assemble(f"seed{seed}_", rc=True) == base, f"reverse-complementing changed the paired UMI assembly (seed {seed})"

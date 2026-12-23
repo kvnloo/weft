@@ -1306,20 +1306,34 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         for (const auto& m : raw_meus) {
             if (m.umi_len > 0) by_cb_umi[m.cell_id][m.umi_bits].push_back(&m);
         }
-        // Paired records arrive in read-name-hash order. Rank them by nodes covered across both mates, then by a hash of
-        // alignment content: name-free, but still varying by fragment so ties do not pile every molecule onto one path.
+        // Paired records arrive in read-name-hash order. Rank them by path.size() + mate_path.size(), then by a hash of
+        // alignment content: name-free, but still varying by molecule so ties do not pile up on one path. Span, UMI and
+        // 5'->3' node IDs do not change when the contig is shifted or reverse-complemented; without a strand the node IDs
+        // are genomic and mirror, so the smaller of the two orientations is hashed.
+        // This order picks the satellite representative and breaks ties. The consensus loop below still takes the longest
+        // `path` alone. The gate is per component: one without paired records keeps BAM order, so single-end-only BAMs are
+        // unaffected, while single-end records sharing a component with a paired record are sorted too.
         if (raw_meus.size() > n_single_meus) {
             std::vector<std::pair<uint64_t, const RawMeuRec*>> ranked;
-            std::vector<int> content;
+            std::vector<int> content, mirrored;
             for (auto& kv_cb : by_cb_umi) {
                 for (auto& kv_umi : kv_cb.second) {
                     auto& recs = kv_umi.second;
                     if (recs.size() < 2) continue;
                     ranked.clear();
                     for (const auto* m : recs) {
-                        content.assign({m->start_bp, m->end_bp});
-                        content.insert(content.end(), m->path.begin(), m->path.end());
-                        content.insert(content.end(), m->mate_path.begin(), m->mate_path.end());
+                        content = m->path;
+                        if (!m->mate_path.empty()) {
+                            content.push_back(-1);
+                            content.insert(content.end(), m->mate_path.begin(), m->mate_path.end());
+                        }
+                        if (strand != '+' && strand != '-') {
+                            mirrored.assign(content.rbegin(), content.rend());
+                            for (int& v : mirrored) if (v >= 0) v = n_nodes - 1 - v;
+                            if (mirrored < content) content.swap(mirrored);
+                        }
+                        content.insert(content.begin(), {m->end_bp - m->start_bp, static_cast<int>(m->umi_bits & 0xffffffffULL),
+                                                         static_cast<int>(m->umi_bits >> 32)});
                         ranked.push_back({hash_str64(reinterpret_cast<const char*>(content.data()), content.size() * sizeof(int)), m});
                     }
                     std::sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) {
