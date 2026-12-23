@@ -1290,17 +1290,19 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         for (const auto& m : raw_meus) if (m.umi_len > 0) { locus_has_umi = true; break; }
     }
     if (locus_has_umi) {
-        auto paths_compat = [](const std::vector<int>& a, const std::vector<int>& b) -> bool {
-            if (a.empty() || b.empty() || a == b) return true;
+        // Returns 0 if disjoint/empty, +1 if overlapping & compatible, -1 if conflicting.
+        auto paths_rel = [](const std::vector<int>& a, const std::vector<int>& b) -> int {
+            if (a.empty() || b.empty()) return 0;
+            if (a == b) return 1;
             const auto& first = (a.front() <= b.front()) ? a : b;
             const auto& second = (a.front() <= b.front()) ? b : a;
-            if (first.back() < second.front()) return true;
+            if (first.back() < second.front()) return 0;
             int jp = -1;
             for (size_t i = 0; i < first.size(); ++i) if (first[i] == second.front()) { jp = static_cast<int>(i); break; }
-            if (jp < 0) return false;
+            if (jp < 0) return -1;
             for (size_t i = 0; i + static_cast<size_t>(jp) < first.size() && i < second.size(); ++i)
-                if (first[static_cast<size_t>(jp) + i] != second[i]) return false;
-            return true;
+                if (first[static_cast<size_t>(jp) + i] != second[i]) return -1;
+            return 1;
         };
         // Paired records arrive in read-name order, so no step below may depend on which record of a UMI comes first.
         // Components without paired records keep BAM order, and with it their existing first-record behaviour.
@@ -1308,12 +1310,48 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         // On an unstranded locus the contig orientation decides which mate fills `path`, so both mates count there.
         const bool both_mates = has_pe && strand == '.';
         auto path_len = [&](const RawMeuRec* r) { return both_mates ? std::max(r->path.size(), r->mate_path.size()) : r->path.size(); };
-        auto recs_compat = [&](const std::vector<const RawMeuRec*>& a, const std::vector<const RawMeuRec*>& b) -> bool {
-            if (!has_pe) return paths_compat(a[0]->path, b[0]->path);
-            for (const auto* x : a) for (const auto* y : b)
-                for (const auto* p : {&x->path, &x->mate_path}) for (const auto* q : {&y->path, &y->mate_path})
-                    if ((both_mates || (p == &x->path && q == &y->path)) && !paths_compat(*p, *q)) return false;
-            return true;
+        using WeightedRec = std::pair<const RawMeuRec*, uint64_t>;
+        auto tied_longest_weighted = [&](const std::vector<const RawMeuRec*>& recs) {
+            std::vector<const RawMeuRec*> tmp;
+            size_t best_len = 0;
+            for (const auto* r : recs) {
+                const size_t len = path_len(r);
+                if (tmp.empty() || len > best_len) { best_len = len; tmp.assign(1, r); }
+                else if (len == best_len) tmp.push_back(r);
+            }
+            std::sort(tmp.begin(), tmp.end(), [&](const RawMeuRec* x, const RawMeuRec* y) {
+                return both_mates ? std::tie(x->path, x->mate_path) < std::tie(y->path, y->mate_path)
+                                  : x->path < y->path;
+            });
+            std::vector<WeightedRec> out;
+            for (size_t i = 0, j = 0; i < tmp.size(); i = j) {
+                while (j < tmp.size() && (both_mates
+                        ? (tmp[j]->path == tmp[i]->path && tmp[j]->mate_path == tmp[i]->mate_path)
+                        : (tmp[j]->path == tmp[i]->path))) ++j;
+                out.emplace_back(tmp[i], static_cast<uint64_t>(j - i));
+            }
+            return out;
+        };
+        // Require a strict majority of overlapping tied-longest evidence to be compatible (or zero conflicts if disjoint),
+        // keeping compatibility symmetric/order-invariant without letting a rare noisy read block deep-family merges.
+        auto recs_compat = [&](const std::vector<WeightedRec>& a_tied, const std::vector<const RawMeuRec*>& b_recs) -> bool {
+            auto b_tied = tied_longest_weighted(b_recs);
+            uint64_t n_support = 0, n_conflict = 0;
+            for (const auto& [x, cx] : a_tied) for (const auto& [y, cy] : b_tied) {
+                const uint64_t w = cx * cy;
+                int r0 = paths_rel(x->path, y->path);
+                if (!both_mates) {
+                    if (r0 < 0) n_conflict += w;
+                    else if (r0 > 0) n_support += w;
+                } else {
+                    int r1 = paths_rel(x->path, y->mate_path);
+                    int r2 = paths_rel(x->mate_path, y->path);
+                    int r3 = paths_rel(x->mate_path, y->mate_path);
+                    if (r0 < 0 || r1 < 0 || r2 < 0 || r3 < 0) n_conflict += w;
+                    else if (r0 > 0 || r1 > 0 || r2 > 0 || r3 > 0) n_support += w;
+                }
+            }
+            return n_conflict == 0 || n_support > n_conflict;
         };
         std::map<uint32_t, std::map<uint64_t, std::vector<const RawMeuRec*>>> by_cb_umi;
         for (const auto& m : raw_meus) {
@@ -1339,6 +1377,7 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                 const auto& maj_recs = umi_map[u_maj];
                 size_t c_maj = maj_recs.size();
                 if (c_maj < 2) continue;
+                std::vector<WeightedRec> maj_tied;
                 for (uint8_t pos = 0; pos < u_len; ++pos) {
                     uint64_t shift = static_cast<uint64_t>(pos) * 2ULL;
                     uint64_t orig_b = (u_maj >> shift) & 3ULL;
@@ -1352,7 +1391,12 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                             if (c_min < c_maj && !local_channel_mdl_branch_test(
                                     static_cast<double>(c_min), static_cast<double>(c_maj + c_min),
                                     0.005 * static_cast<double>(u_len), 0.05, 4, std::max<int>(static_cast<int>(umis.size()), 1))) {
-                                if (recs_compat(maj_recs, min_recs)) parent_of[probe] = u_maj;
+                                if (!has_pe) {
+                                    if (paths_rel(maj_recs[0]->path, min_recs[0]->path) >= 0) parent_of[probe] = u_maj;
+                                } else {
+                                    if (maj_tied.empty()) maj_tied = tied_longest_weighted(maj_recs);
+                                    if (recs_compat(maj_tied, min_recs)) parent_of[probe] = u_maj;
+                                }
                             }
                         }
                     }
@@ -1384,10 +1428,16 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                     er_min = std::min(er_min, r->err_rate);
                 }
                 std::sort(tied.begin(), tied.end(), [&](const auto* x, const auto* y) { return key(x) < key(y); });
+                // Quantize equal shares onto 2^-40 with the remainder on the last group so whole molecules sum bit-exactly.
+                double sum_w = 0.0;
                 for (size_t i = 0, j = 0; i < tied.size(); i = j) {
                     while (j < tied.size() && key(tied[j]) == key(tied[i])) ++j;
                     const RawMeuRec& r = *tied[i];
-                    const double w = w_mol * static_cast<double>(j - i) / static_cast<double>(tied.size());
+                    const double w = (j == tied.size())
+                        ? (w_mol - sum_w)
+                        : std::ldexp(std::nearbyint(std::ldexp(
+                              w_mol * static_cast<double>(j - i) / static_cast<double>(tied.size()), 40)), -40);
+                    sum_w += w;
                     dedup_meus.push_back({r.path, r.mate_path, w, s_min, e_max, er_min, cid, root_u, u_len, r.is_single_mol_long, r.channel_id});
                 }
             }

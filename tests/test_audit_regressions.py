@@ -4702,3 +4702,82 @@ def test_paired_umi_satellite_merge_ignores_read_names(tmp_path):
             pairs.append((f"CELL{m % 4}", u, _spliced_blocks(iso, a, b), _spliced_blocks(iso, 300, 400), 0))
     runs = [[(t.exons, t.abundance) for t in _assemble_paired_umi(tmp_path, f"n{k}_", pairs, contig)] for k in range(6)]
     assert runs[0] and all(r == runs[0] for r in runs), runs
+
+
+def test_paired_umi_two_molecule_exact_sum_keeps_transcript(tmp_path):
+    """Equal-split UMI weights quantized on 2^-40 with remainder on the last group sum to 1.0 bit-exactly,
+    preventing 1 + 1/3 + 1/3 + 1/3 = 1.9999999999999998 from falling below WEFTs < 2.0 gate."""
+    exons = [(1000 + 600 * i, 1150 + 600 * i) for i in range(4)]
+    contig = _paired_umi_contig(np.random.default_rng(7), exons, 5000)
+    # Deterministic two-molecule 4-exon cohort: CELL0 has 1 longest path (weight 1.0), CELL1 has 3 tied
+    # distinct longest paths (weights 1/3 each). On 475d0857 plain float division sums to 2.0 - 1 ULP and drops it.
+    for ulen, seed in ((10, 40), (12, 56)):
+        rng = np.random.default_rng(seed)
+        pairs = []
+        for cell in range(2):
+            umi = "".join(rng.choice(list("ACGT"), size=ulen))
+            for a in rng.integers(0, 150 * 4 - 320 + 1, size=6):
+                pairs.append((
+                    f"CELL{cell}", umi,
+                    _spliced_blocks(exons, int(a), int(a) + 100),
+                    _spliced_blocks(exons, int(a) + 220, int(a) + 320),
+                    0,
+                ))
+        txs = _assemble_paired_umi(tmp_path, f"twomol_{ulen}_{seed}_", pairs, contig)
+        assert any(len(t.exons) == 4 for t in txs), f"dropped 2-molecule 4-exon transcript (ulen={ulen}, seed={seed}): {txs}"
+
+
+
+def test_paired_umi_satellite_merge_noisy_parent_still_merges_clean_satellite(tmp_path):
+    """A rare noisy exon-skipping read in a deep parent family (shorter or same path length) must not block merging a clean Hamming-1 satellite."""
+    exons = [(1000 + 600 * i, 1150 + 600 * i) for i in range(4)]
+    skip = exons[:1] + exons[2:]
+    contig = _paired_umi_contig(np.random.default_rng(7), exons, 5000)
+    # (a) Shorter noisy exon-skipping read in a 4-exon parent family
+    rng = np.random.default_rng(1)
+    pairs = []
+    for m in range(5):
+        umi = "".join(rng.choice(list("ACGT"), size=10))
+        sat = umi[:-1] + "ACGT"["ACGT".index(umi[-1]) - 1]
+        for _ in range(20):
+            pairs.append(("CELL0", umi, _spliced_blocks(exons, 80, 320), _spliced_blocks(exons, 380, 480), 0))
+        pairs.append(("CELL0", umi, _spliced_blocks(skip, 80, 320), _spliced_blocks(skip, 340, 440), 0))
+        pairs.append(("CELL0", sat, _spliced_blocks(exons, 80, 320), _spliced_blocks(exons, 380, 480), 0))
+    txs = _assemble_paired_umi(tmp_path, "sat_noisy_short_", pairs, contig)
+    assert len(txs) == 1 and len(txs[0].exons) == 4, f"expected single 4-exon transcript, got {txs}"
+    assert txs[0].abundance == pytest.approx(5.0, abs=0.5), f"noisy shorter parent read blocked satellite merge ({txs})"
+    # (b) Same-length (2-exon) noisy exon-skipping read [0,2] in a depth-50 100bp parent family
+    rng2 = np.random.default_rng(1)
+    pairs2 = []
+    for m in range(5):
+        umi = "".join(rng2.choice(list("ACGT"), size=10))
+        sat = umi[:-1] + "ACGT"["ACGT".index(umi[-1]) - 1]
+        for _ in range(50):
+            a = int(rng2.integers(0, 150 * 4 - 320 + 1))
+            pairs2.append(("CELL0", umi, _spliced_blocks(exons, a, a + 100), _spliced_blocks(exons, a + 220, a + 320), 0))
+        pairs2.append(("CELL0", umi, _spliced_blocks(skip, 100, 200), _spliced_blocks(skip, 320, 420), 0))
+        a = int(rng2.integers(0, 150 * 4 - 320 + 1))
+        pairs2.append(("CELL0", sat, _spliced_blocks(exons, a, a + 100), _spliced_blocks(exons, a + 220, a + 320), 0))
+    txs2 = _assemble_paired_umi(tmp_path, "sat_noisy_same_", pairs2, contig)
+    assert len(txs2) == 1 and len(txs2[0].exons) == 4, f"expected single 4-exon transcript, got {txs2}"
+    assert txs2[0].abundance == pytest.approx(5.0, abs=0.5), f"same-length noisy parent read blocked satellite merge ({txs2})"
+
+
+def test_paired_umi_satellite_merge_rejects_incompatible_longest_satellite(tmp_path):
+    """A Hamming-1 satellite whose longest path conflicts with the parent tied longest path must NOT merge."""
+    exons = [(1000 + 600 * i, 1150 + 600 * i) for i in range(4)]
+    skip = exons[:1] + exons[2:]
+    contig = _paired_umi_contig(np.random.default_rng(7), exons, 5000)
+    rng = np.random.default_rng(2)
+    pairs = []
+    for m in range(5):
+        umi = "".join(rng.choice(list("ACGT"), size=10))
+        sat = umi[:-1] + "ACGT"["ACGT".index(umi[-1]) - 1]
+        # Parent spans all 4 exons (longest path [0,1,2] containing exon 1, mate [2,3]); satellite spans 3 exons [0,2,3] skipping exon 1.
+        for _ in range(20):
+            pairs.append(("CELL0", umi, _spliced_blocks(exons, 80, 320), _spliced_blocks(exons, 380, 480), 0))
+        pairs.append(("CELL0", sat, _spliced_blocks(skip, 80, 320), _spliced_blocks(skip, 340, 440), 0))
+    txs = _assemble_paired_umi(tmp_path, "sat_incompat_", pairs, contig)
+    by_n = {len(t.exons): t.abundance for t in txs}
+    assert set(by_n) == {3, 4}, f"incompatible satellite was incorrectly merged into parent: {by_n}"
+    assert sum(by_n.values()) >= 8.0, f"expected ~10 unmerged molecules across both isoforms, got {by_n}"
