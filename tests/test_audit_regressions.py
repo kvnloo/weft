@@ -4419,3 +4419,57 @@ def test_fr_pairs_do_not_join_transcript_ends_sharing_short_repeat(mode, bridged
             contigs = _denovo_contigs(td, *zip(*pairs), mode)[1]
         assert contigs and all(s in t or _rc(s) in t for s in contigs), "scrambled contig joined through the end repeat"
         assert _has(t[20:-20], contigs) == bridged, "coverage gap joined" if not bridged else "true bridge lost"
+
+
+@pytest.mark.parametrize("mode", ["forward", "reverse", "unstranded"])
+def test_pe_kmer_engine_read_rc_symmetry_infers_mate_orientation(mode):
+    """Reverse-complementing every read in place turns an inward (FR) library outward (RF): the orientation is inferred from
+    the library's own pairs, so PE gap bridges survive and links never point backwards through a transcript-end repeat."""
+    rng = np.random.default_rng(9507)
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    pairs, joined, split = [], [], []
+    for i in range(8):
+        rep = rand(16)
+        t = rep + rand(868) + rep
+        lo, hi = (458, 442) if i % 2 else (440, 460)  # 16 bp overlap (joinable) or a real 20 bp gap
+        (joined if i % 2 else split).append(t)
+        pairs += _fr_tile(t, 0, lo) + _fr_tile(t, hi, 900)
+        pairs += [(t[j:j + 100], _rc(t[j + 150:j + 250])) for j in range(320, 341, 2)]
+    r1s, r2s = zip(*pairs)
+    flip = {"forward": "reverse", "reverse": "forward", "unstranded": "unstranded"}[mode]
+    if mode == "reverse":
+        r1s, r2s = r2s, r1s
+    with tempfile.TemporaryDirectory() as td:
+        fr = _denovo_contigs(td, r1s, r2s, mode)[1]
+        rf = _denovo_contigs(td, [_rc(s) for s in r1s], [_rc(s) for s in r2s], flip)[1]
+    canon = lambda cs: sorted(min(s, _rc(s)) for s in cs)
+    assert canon(fr) == canon(rf), "reverse-complementing every read changed the contigs"
+    for contigs in (fr, rf):
+        assert all(_has(t[20:-20], contigs) for t in joined), "PE-supported gap not bridged"
+        assert not any(_has(t[20:-20], contigs) for t in split), "coverage gap joined"
+        assert all(any(s in t or _rc(s) in t for t in joined + split) for s in contigs), "scrambled contig"
+
+
+@pytest.mark.parametrize("clip", [1, 10])
+@pytest.mark.parametrize("bridged", [False, True])
+def test_short_insert_5p_clipped_fr_pairs_do_not_vote_rf(clip, bridged):
+    """Short-insert (90 bp) FR pairs with 5' clipping (e.g. HEADCROP / cutadapt -u) overlap with
+    a.first_pos > b.first_pos and a.last_pos > b.last_pos. Orientation voting must ignore overlapping
+    pairs so FR gap bridges survive and no backwards link joins the transcript ends through a repeat."""
+    rng = np.random.default_rng(9508 + clip * 10 + int(bridged))
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    rep = rand(16)
+    t = rep + rand(868) + rep
+    lo, hi = (458, 442) if bridged else (440, 460)
+    pairs = []
+    for seg_lo, seg_hi in ((0, lo), (hi, 900)):
+        starts = list(range(seg_lo, seg_hi - 90, 4)) + [seg_hi - 90]
+        for s in starts:
+            frag = t[s:s + 90]
+            pairs += [(frag[clip:], _rc(frag[:90 - clip]))] * 2
+    # Inward FR pairs bridging the internal break (different unitigs, so they do not vote)
+    pairs += [(t[j:j + 80], _rc(t[j + 140:j + 220])) for j in range(340, 361, 2)]
+    with tempfile.TemporaryDirectory() as td:
+        contigs = _denovo_contigs(td, *zip(*pairs), "unstranded")[1]
+    assert contigs and all(s in t or _rc(s) in t for s in contigs), "scrambled contig joined through the end repeat"
+    assert _has(t[20:-20], contigs) == bridged, "coverage gap joined" if not bridged else "true FR bridge lost"
