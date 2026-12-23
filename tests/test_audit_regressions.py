@@ -4448,3 +4448,28 @@ def test_pe_kmer_engine_read_rc_symmetry_infers_mate_orientation(mode):
         assert all(_has(t[20:-20], contigs) for t in joined), "PE-supported gap not bridged"
         assert not any(_has(t[20:-20], contigs) for t in split), "coverage gap joined"
         assert all(any(s in t or _rc(s) in t for t in joined + split) for s in contigs), "scrambled contig"
+
+
+@pytest.mark.parametrize("clip", [1, 10])
+@pytest.mark.parametrize("bridged", [False, True])
+def test_short_insert_5p_clipped_fr_pairs_do_not_vote_rf(clip, bridged):
+    """Short-insert (90 bp) FR pairs with 5' clipping (e.g. HEADCROP / cutadapt -u) overlap with
+    a.first_pos > b.first_pos and a.last_pos > b.last_pos. Orientation voting must ignore overlapping
+    pairs so FR gap bridges survive and no backwards link joins the transcript ends through a repeat."""
+    rng = np.random.default_rng(9508 + clip * 10 + int(bridged))
+    def rand(n): return "".join(rng.choice(list("ACGT"), size=n))
+    rep = rand(16)
+    t = rep + rand(868) + rep
+    lo, hi = (458, 442) if bridged else (440, 460)
+    pairs = []
+    for seg_lo, seg_hi in ((0, lo), (hi, 900)):
+        starts = list(range(seg_lo, seg_hi - 90, 4)) + [seg_hi - 90]
+        for s in starts:
+            frag = t[s:s + 90]
+            pairs += [(frag[clip:], _rc(frag[:90 - clip]))] * 2
+    # Inward FR pairs bridging the internal break (different unitigs, so they do not vote)
+    pairs += [(t[j:j + 80], _rc(t[j + 140:j + 220])) for j in range(340, 361, 2)]
+    with tempfile.TemporaryDirectory() as td:
+        contigs = _denovo_contigs(td, *zip(*pairs), "unstranded")[1]
+    assert contigs and all(s in t or _rc(s) in t for s in contigs), "scrambled contig joined through the end repeat"
+    assert _has(t[20:-20], contigs) == bridged, "coverage gap joined" if not bridged else "true FR bridge lost"

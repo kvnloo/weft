@@ -3116,14 +3116,15 @@ static DeNovoStats run_denovo_pipeline(
         }
         struct BridgeRec { int cnt = 0; std::string seq; };
         std::map<std::pair<int, int>, BridgeRec> gap_bridges;
-        // Mates link inward (FR) or outward (RF). Mate pairs lying on one unitig vote on which, library-wide.
+        // Mates link inward (FR) or outward (RF). Non-overlapping same-unitig pairs vote library-wide.
         std::map<std::pair<int, int>, int> pe_links, pe_links_rf;
         int64_t n_fr = 0, n_rf = 0;
 
         int rc_g = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
             std::vector<std::map<std::pair<int, int>, BridgeRec>> tl_gaps(nt_dn);
             std::vector<std::map<std::pair<int, int>, int>> tl_pe(nt_dn), tl_pe_rf(nt_dn);
-#pragma omp parallel reduction(+ : n_fr, n_rf)
+            std::vector<int64_t> tl_fr(nt_dn, 0), tl_rf(nt_dn, 0);
+#pragma omp parallel
             {
                 int tid = 0;
 #ifdef _OPENMP
@@ -3132,6 +3133,7 @@ static DeNovoStats run_denovo_pipeline(
                 auto& lg = tl_gaps[tid];
                 auto& lp = tl_pe[tid];
                 auto& lp_rf = tl_pe_rf[tid];
+                int64_t l_fr = 0, l_rf = 0;
                 std::string ra, rb;
                 struct ReadEnds { int first = -1, last = -1, first_pos = -1, last_pos = -1; };
                 // Records read-anchored gap bridges and returns the read's first/last unitig IDs (-1 if none) and offsets therein.
@@ -3171,11 +3173,12 @@ static DeNovoStats run_denovo_pipeline(
                     links[{u, v}] += 1;
                     return true;
                 };
-                // FR if a both starts and ends before b on their shared unitig, RF if after; containment is uninformative.
+                // Non-overlapping same-unitig pairs unambiguously separate inward (FR) from outward (RF).
                 auto vote = [&](const ReadEnds& a, const ReadEnds& b) {
                     if (a.first < 0 || a.last != a.first || b.first != a.first || b.last != a.first) return;
-                    if (a.first_pos < b.first_pos && a.last_pos < b.last_pos) ++n_fr;
-                    else if (a.first_pos > b.first_pos && a.last_pos > b.last_pos) ++n_rf;
+                    if (a.first_pos > a.last_pos || b.first_pos > b.last_pos) return;
+                    if (a.last_pos + k < b.first_pos) ++l_fr;
+                    else if (b.last_pos + k < a.first_pos) ++l_rf;
                 };
 #pragma omp for schedule(static)
                 for (size_t i = 0; i < c1.size(); ++i) {
@@ -3199,6 +3202,8 @@ static DeNovoStats run_denovo_pipeline(
                         }
                     }
                 }
+                tl_fr[tid] = l_fr;
+                tl_rf[tid] = l_rf;
             }
             for (int t = 0; t < nt_dn; ++t) {
                 for (auto& kv : tl_gaps[t]) {
@@ -3208,6 +3213,8 @@ static DeNovoStats run_denovo_pipeline(
                 }
                 for (const auto& kv : tl_pe[t]) pe_links[kv.first] += kv.second;
                 for (const auto& kv : tl_pe_rf[t]) pe_links_rf[kv.first] += kv.second;
+                n_fr += tl_fr[t];
+                n_rf += tl_rf[t];
             }
         });
         if (rc_g != 0) { stats.status = rc_g; return stats; }
