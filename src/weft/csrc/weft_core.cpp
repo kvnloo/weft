@@ -1573,8 +1573,8 @@ static LocusSolution solve_locus_internal(const SegmentDAG& dag_raw, const std::
         }
     }
 
-    // Re-prune any < 2-molecule dust path left after 2-Opt bridge swap polishing (reference-guided BAM mode)
-    while (dag.k_overlap == 0 && active_paths.size() > 1) {
+    // Re-prune any < 2-molecule dust path left after 2-Opt bridge swap polishing (reference-guided and de novo modes)
+    while (active_paths.size() > 1) {
         size_t min_i = 0;
         for (size_t j = 1; j < active_paths.size(); ++j) {
             if (theta[j] < theta[min_i]) min_i = j;
@@ -3707,7 +3707,8 @@ static DeNovoStats run_denovo_pipeline(
     if (add_rc) {
         std::sort(cands.begin(), cands.end(), [](const EmittedCand& a, const EmittedCand& b) {
             if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
-            return a.abund > b.abund;
+            if (a.abund != b.abund) return a.abund > b.abund;
+            return a.seq < b.seq;
         });
     }
     std::ofstream ofs(out_fasta_path);
@@ -3795,7 +3796,8 @@ int weft_solve_locus_c(
     int* out_unphased_nodes,
     double* out_delta_mdl,
     double* out_gamma_3p,
-    double* out_theta0
+    double* out_theta0,
+    int k_overlap
 ) {
     try {
         if (n_nodes <= 0 || !lengths || !is_start || !is_end || n_edges < 0 || n_meus < 0 ||
@@ -3832,6 +3834,7 @@ int weft_solve_locus_c(
         dag.eps_hat = eps_hat;
         dag.phi_disp = phi_disp;
         dag.alpha_fwer = alpha_fwer;
+    dag.k_overlap = k_overlap;
 
         std::vector<weft::MEU> meus;
         meus.reserve(n_meus);

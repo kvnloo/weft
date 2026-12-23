@@ -243,6 +243,7 @@ def _load_c_lib():
                     ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
                     ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
                     ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int,
                 ]
                 lib.weft_solve_locus_c.restype = ctypes.c_int
                 lib.weft_denovo_assemble_c.argtypes = [
@@ -382,6 +383,7 @@ def _solve_locus_cpp_validated(dag: SegmentDAG, meus: List[MEU]) -> LocusSolutio
         ctypes.byref(out_n_paths), i_ptr(out_path_offs), i_ptr(out_path_nodes),
         d_ptr(out_abunds), ctypes.byref(out_n_unphased), i_ptr(out_unphased),
         ctypes.byref(out_delta_mdl), ctypes.byref(out_gamma_3p), ctypes.byref(out_theta0),
+        int(dag.k_overlap),
     )
     if rc != 0:
         raise ValueError(f"weft_solve_locus_c rejected invalid input (status {rc})")
@@ -1102,7 +1104,7 @@ def _solve_locus_python_validated(dag_in: SegmentDAG, meus_in: List[MEU]) -> Loc
                 if swapped:
                     break
 
-    while dag.k_overlap == 0 and len(active_paths) > 1:
+    while len(active_paths) > 1:
         min_i = int(np.argmin(theta))
         if float(theta[min_i]) >= 2.0:
             break

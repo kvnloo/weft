@@ -1,5 +1,5 @@
 {
-  "version": "0.9.0",
+  "version": "0.9.5",
   "hardware": "32-vCPU x86_64 + NVIDIA H100 80GB",
   "incumbent_versions": {
     "StringTie": "3.0.3",
@@ -5957,6 +5957,43 @@
         "with_ref": 767,
         "no_ref": 586
       }
+    }
+  },
+  "denovo_short_read_v095": {
+    "chr22_rev": {
+      "f1": 59.2,
+      "prec": 78.63,
+      "chimera_pct": 8.55,
+      "wall_s": 1.1973,
+      "peak_rss_mb": 332.31
+    },
+    "sirv_rev": {
+      "f1": 52.42,
+      "prec": 56.0,
+      "chimera_pct": 22.0,
+      "wall_s": 0.5338,
+      "peak_rss_mb": 295.53
+    },
+    "pombe_500k": {
+      "f1": 32.58,
+      "prec": 89.71,
+      "chimera_pct": 4.52,
+      "wall_s": 33.4448,
+      "peak_rss_mb": 1623.59
+    },
+    "real_dmel": {
+      "f1": 5.92,
+      "prec": 97.63,
+      "chimera_pct": 0.58,
+      "wall_s": 48.3296,
+      "peak_rss_mb": 3050.75
+    },
+    "real_arab": {
+      "f1": 0.37,
+      "prec": 97.91,
+      "chimera_pct": 0.78,
+      "wall_s": 15.8714,
+      "peak_rss_mb": 1004.84
     }
   }
 }

@@ -4473,3 +4473,109 @@ def test_short_insert_5p_clipped_fr_pairs_do_not_vote_rf(clip, bridged):
         contigs = _denovo_contigs(td, *zip(*pairs), "unstranded")[1]
     assert contigs and all(s in t or _rc(s) in t for s in contigs), "scrambled contig joined through the end repeat"
     assert _has(t[20:-20], contigs) == bridged, "coverage gap joined" if not bridged else "true FR bridge lost"
+
+
+def test_weft6_compat_pair_beats_incompatible_overlap_zero_gap():
+    """An incompatible overlapping mate fragment (node_gap==0, !compat) must NOT shadow a valid non-overlapping splice-compatible mate pair."""
+    import pysam
+    import weft
+
+    with tempfile.TemporaryDirectory() as td:
+        seq = ["A"] * 8000
+        for s, e in [(1200, 3000), (2200, 3000), (3200, 4000), (3200, 5000), (4200, 6000), (5200, 6000)]:
+            seq[s:s + 2] = list("GT"); seq[e - 2:e] = list("AG")
+        fa = os.path.join(td, "g.fa"); open(fa, "w").write(">chr1\n" + "".join(seq) + "\n")
+        hdr = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": len(seq)}]}
+        ub, sb = os.path.join(td, "u.bam"), os.path.join(td, "s.bam")
+
+        def mk(nm, flg, exs, mpos=0):
+            r = pysam.AlignedSegment()
+            r.query_name = nm; r.flag = flg; r.reference_id = 0; r.reference_start = exs[0][0]; r.mapping_quality = 60
+            r.next_reference_id = 0 if (flg & 1) else -1; r.next_reference_start = mpos
+            cig = []; qlen = 0
+            for idx, (a, b) in enumerate(exs):
+                cig.append((0, b - a)); qlen += (b - a)
+                if idx + 1 < len(exs): cig.append((3, exs[idx + 1][0] - b))
+            r.query_sequence = "A" * qlen; r.cigar = cig
+            r.query_qualities = pysam.qualitystring_to_array("I" * qlen)
+            r.set_tag("XS", "+"); r.set_tag("NM", 0); return r
+
+        E0a, E0b, Em, E1, E2, Ee = (1000, 1200), (2000, 2200), (3000, 3200), (4000, 4200), (5000, 5200), (6000, 6200)
+        with pysam.AlignmentFile(ub, "wb", header=hdr) as out:
+            for i in range(30):
+                out.write(mk(f"lA_{i}", 0, [E0a, Em]))
+                out.write(mk(f"lB_{i}", 0, [E0b, Em]))
+                out.write(mk(f"rA_{i}", 0, [Em, E1, Ee]))
+                out.write(mk(f"rB_{i}", 0, [Em, E2, Ee]))
+            for i in range(30):
+                s1 = 4008 + (i % 15) * 3
+                out.write(mk(f"p1_{i}", 0x1 | 0x40, [E0a, (s1, s1 + 100)], 3000))
+                out.write(mk(f"p1_{i}", 0x1 | 0x80 | 0x10, [Em, E2, Ee], 1000))
+                s2 = 5008 + (i % 15) * 3
+                out.write(mk(f"p2_{i}", 0x1 | 0x40, [E0b, (s2, s2 + 100)], 3000))
+                out.write(mk(f"p2_{i}", 0x1 | 0x80 | 0x10, [Em, E1, Ee], 2000))
+        pysam.sort("-o", sb, ub)
+        txs = weft.assemble_reference(sb, os.path.join(td, "o.gtf"), ref_fasta=fa, threads=2)
+        chains = {tuple(t.exons) for t in txs}
+        iso1 = ((1001, 1200), (3001, 3200), (5001, 5200), (6001, 6200))
+        iso2 = ((2001, 2200), (3001, 3200), (4001, 4200), (6001, 6200))
+        assert iso1 in chains and iso2 in chains, f"Shadowed mate pairs mis-phased isoforms! Got: {chains}"
+
+
+def test_v095_sr_denovo_cpp_and_python_post2opt_dust_prune_parity():
+    # Post-2-Opt theta < 2.0 pruning eliminates post-2-Opt ~0.000 ghosts (seed=672 leaks 1.4e-5 in v0.9.3!) and keeps C++/Python exact.
+    import random
+    from weft.core import MEU, solve_locus
+
+    # (a) Exact deterministic 2-Opt ghost regression (seed=672: v0.9.3 leaves a 4th path at theta=1.4e-5; v0.9.4 prunes it to 3 paths >= 2.0!)
+    import random
+    rng = random.Random(672)
+    lens = [rng.randint(50, 220) for _ in range(7)]
+    edges = [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (3, 5), (4, 6), (5, 6), (0, 3), (3, 6)]
+    d = _dag(7, lens, edges, {0}, {6}, eps_hat=0.005)
+    d.k_overlap = 25
+    meus = (
+        [MEU(path=(0, 1, 3))] * rng.randint(20, 60)
+        + [MEU(path=(0, 2, 3))] * rng.randint(20, 60)
+        + [MEU(path=(3, 4, 6))] * rng.randint(20, 60)
+        + [MEU(path=(3, 5, 6))] * rng.randint(20, 60)
+        + [MEU(path=(1, 3, 4))] * rng.randint(1, 8)
+        + [MEU(path=(2, 3, 5))] * rng.randint(1, 8)
+        + [MEU(path=(1, 3, 5))] * rng.randint(0, 3)
+        + [MEU(path=(2, 3, 4))] * rng.randint(0, 3)
+        + [MEU(path=(0, 3, 6))] * rng.randint(0, 6)
+    )
+    sc = solve_locus(d, meus, backend="cpp", enable_cross_cell=False)
+    sp = solve_locus(d, meus, backend="python", enable_cross_cell=False)
+    assert set(sc.paths) == set(sp.paths), f"C++/Py mismatch on ghost seed 672: {sc.paths} vs {sp.paths}"
+    assert len(sc.paths) >= 2 and min(sc.abundances) >= 2.0 - 1e-6, f"Post-2-Opt ghost leaked (< 2.0): {sc.abundances}"
+    assert len(sp.paths) >= 2 and min(sp.abundances) >= 2.0 - 1e-6, f"Python post-2-Opt ghost leaked (< 2.0): {sp.abundances}"
+
+    # (b) 100 random PE & LR graphs: 0 C++/Python mismatches and 0 < 2.0 ghosts
+    rng2 = random.Random(9401)
+    for trial in range(100):
+        is_pe = (trial % 2 == 0)
+        n = rng2.randint(5, 8)
+        l2 = [rng2.randint(80, 350) for _ in range(n)]
+        e2 = []
+        for u in range(n - 1):
+            e2.append((u, u + 1))
+            if u + 2 < n and rng2.random() < 0.6:
+                e2.append((u, u + 2))
+        dag2 = _dag(n, l2, e2, {0}, {n - 1}, eps_hat=0.005)
+        dag2.k_overlap = 25
+        p1 = tuple(range(n))
+        p2 = tuple(i for i in range(n) if i != 2) if (1, 3) in e2 else p1
+        m2 = []
+        for _ in range(rng2.randint(15, 45)):
+            p = p1 if rng2.random() < 0.65 else p2
+            if is_pe:
+                j0 = rng2.randint(0, max(0, len(p) - 2))
+                m2.append(MEU(path=p[j0:min(len(p), j0 + 2)], mate_path=p[min(len(p) - 1, j0 + 1):min(len(p), j0 + 3)]))
+            else:
+                m2.append(MEU(path=p))
+        r_c = solve_locus(dag2, m2, backend="cpp", enable_cross_cell=False)
+        r_p = solve_locus(dag2, m2, backend="python", enable_cross_cell=False)
+        assert set(r_c.paths) == set(r_p.paths), f"C++/Py mismatch on trial {trial}"
+        if len(r_c.paths) > 1:
+            assert min(r_c.abundances) >= 2.0 - 1e-6
