@@ -2359,7 +2359,10 @@ struct HyperLogLog14 {
 struct KmerEntry {
     uint64_t key = UINT64_MAX;
     uint32_t total = 0;
-    uint32_t ext_fail = 0;
+    union {
+        uint32_t ext_fail = 0;
+        int32_t u_pos;
+    };
     union {
         uint32_t out_cnt[4];
         int32_t trans_uid[4];
@@ -2965,6 +2968,7 @@ static DeNovoStats run_denovo_pipeline(
         }
     }
     // Union handoff: out_cnt[4] is never read after Pass 2b -> initialize trans_uid[4] = -1 for Pass 3!
+    // Likewise ext_fail -> u_pos, the k-mer's offset in its outgoing unitig (0 for every unitig it starts).
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t s = 0; s < ShardedKmerTable::N_SHARDS; ++s) {
         for (auto& e : table.shards[s].slots) {
@@ -3001,6 +3005,7 @@ static DeNovoStats run_denovo_pipeline(
             if (!ec || (ec->vis_mask & (1 << b))) break;
             ec->vis_mask |= static_cast<uint8_t>(1 << b);
             ec->trans_uid[b] = uid;
+            ec->u_pos = static_cast<int32_t>(seq.size()) - k;
             seq.push_back(dec[b]);
             uint64_t nxt = ((cur << 2) | static_cast<uint64_t>(b)) & k_mask;
             const auto* en = table.find(nxt);
@@ -3111,12 +3116,14 @@ static DeNovoStats run_denovo_pipeline(
         }
         struct BridgeRec { int cnt = 0; std::string seq; };
         std::map<std::pair<int, int>, BridgeRec> gap_bridges;
-        std::map<std::pair<int, int>, int> pe_links;
+        // Mates link inward (FR) or outward (RF). Mate pairs lying on one unitig vote on which, library-wide.
+        std::map<std::pair<int, int>, int> pe_links, pe_links_rf;
+        int64_t n_fr = 0, n_rf = 0;
 
         int rc_g = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
             std::vector<std::map<std::pair<int, int>, BridgeRec>> tl_gaps(nt_dn);
-            std::vector<std::map<std::pair<int, int>, int>> tl_pe(nt_dn);
-#pragma omp parallel
+            std::vector<std::map<std::pair<int, int>, int>> tl_pe(nt_dn), tl_pe_rf(nt_dn);
+#pragma omp parallel reduction(+ : n_fr, n_rf)
             {
                 int tid = 0;
 #ifdef _OPENMP
@@ -3124,10 +3131,13 @@ static DeNovoStats run_denovo_pipeline(
 #endif
                 auto& lg = tl_gaps[tid];
                 auto& lp = tl_pe[tid];
+                auto& lp_rf = tl_pe_rf[tid];
                 std::string ra, rb;
-                // Records read-anchored gap bridges and returns the read's {first, last} unitig IDs (-1 if none).
-                auto scan_gap = [&](const std::string& r) -> std::pair<int, int> {
-                    uint64_t km = 0; int valid = 0, last_u = -1, last_pos = -1, first_uid = -1, last_uid = -1;
+                struct ReadEnds { int first = -1, last = -1, first_pos = -1, last_pos = -1; };
+                // Records read-anchored gap bridges and returns the read's first/last unitig IDs (-1 if none) and offsets therein.
+                auto scan_gap = [&](const std::string& r) -> ReadEnds {
+                    ReadEnds ends;
+                    uint64_t km = 0; int valid = 0, last_u = -1, last_pos = -1;
                     for (size_t i = 0; i < r.size(); ++i) {
                         int b = base_to_2bit(r[i]);
                         if (b < 0) { valid = 0; km = 0; last_u = -1; continue; }
@@ -3135,8 +3145,8 @@ static DeNovoStats run_denovo_pipeline(
                             const auto* e = table.find(km);
                             if (e && e->trans_uid[b] >= 0) {
                                 int uid = e->trans_uid[b], cur_pos = static_cast<int>(i);
-                                if (first_uid < 0) first_uid = uid;
-                                last_uid = uid;
+                                if (ends.first < 0) { ends.first = uid; ends.first_pos = e->u_pos; }
+                                ends.last = uid; ends.last_pos = e->u_pos;
                                 if (last_u >= 0 && uid != last_u && u_out_deg[last_u] == 0 && u_in_deg[uid] == 0) {
                                     int gap = cur_pos - last_pos;
                                     if (gap >= 2 && gap <= k + 45) {
@@ -3154,7 +3164,18 @@ static DeNovoStats run_denovo_pipeline(
                         km = ((km << 2) | static_cast<uint64_t>(b)) & k_mask;
                         ++valid;
                     }
-                    return {first_uid, last_uid};
+                    return ends;
+                };
+                auto add_link = [&](std::map<std::pair<int, int>, int>& links, int u, int v) {
+                    if (u < 0 || v < 0 || u == v || u_out_deg[u] != 0 || u_in_deg[v] != 0) return false;
+                    links[{u, v}] += 1;
+                    return true;
+                };
+                // FR if a both starts and ends before b on their shared unitig, RF if after; containment is uninformative.
+                auto vote = [&](const ReadEnds& a, const ReadEnds& b) {
+                    if (a.first < 0 || a.last != a.first || b.first != a.first || b.last != a.first) return;
+                    if (a.first_pos < b.first_pos && a.last_pos < b.last_pos) ++n_fr;
+                    else if (a.first_pos > b.first_pos && a.last_pos > b.last_pos) ++n_rf;
                 };
 #pragma omp for schedule(static)
                 for (size_t i = 0; i < c1.size(); ++i) {
@@ -3164,16 +3185,17 @@ static DeNovoStats run_denovo_pipeline(
                     } else {
                         const std::string& a = (stranded_mode == 2) ? c2[i] : c1[i];
                         const std::string& b = (stranded_mode == 2) ? c1[i] : c2[i];
-                        int u1 = scan_gap(a).second, u2 = scan_gap(b).first;
-                        bool added_fwd = (u1 >= 0 && u2 >= 0 && u1 != u2 && u_out_deg[u1] == 0 && u_in_deg[u2] == 0);
-                        if (added_fwd) lp[{u1, u2}] += 1;
+                        const ReadEnds ea = scan_gap(a), eb = scan_gap(b);
+                        vote(ea, eb);
+                        bool fr = add_link(lp, ea.last, eb.first), rf = add_link(lp_rf, eb.last, ea.first);
                         if (add_rc) {
                             revcomp_into(a, ra);
                             revcomp_into(b, rb);
-                            int r1 = scan_gap(rb).second, r2 = scan_gap(ra).first;
-                            if (r1 >= 0 && r2 >= 0 && r1 != r2 && u_out_deg[r1] == 0 && u_in_deg[r2] == 0 && (!added_fwd || r1 != u1 || r2 != u2)) {
-                                lp[{r1, r2}] += 1;
-                            }
+                            const ReadEnds ca = scan_gap(ra), cb = scan_gap(rb);
+                            vote(cb, ca);
+                            // A self-complementary link is the same evidence on both strands: count the pair once.
+                            if (!fr || cb.last != ea.last || ca.first != eb.first) add_link(lp, cb.last, ca.first);
+                            if (!rf || ca.last != eb.last || cb.first != ea.first) add_link(lp_rf, ca.last, cb.first);
                         }
                     }
                 }
@@ -3185,10 +3207,11 @@ static DeNovoStats run_denovo_pipeline(
                     if (!kv.second.seq.empty() && (dst.seq.empty() || kv.second.seq < dst.seq)) dst.seq = std::move(kv.second.seq);
                 }
                 for (const auto& kv : tl_pe[t]) pe_links[kv.first] += kv.second;
+                for (const auto& kv : tl_pe_rf[t]) pe_links_rf[kv.first] += kv.second;
             }
         });
         if (rc_g != 0) { stats.status = rc_g; return stats; }
-        for (const auto& kv : pe_links) {
+        for (const auto& kv : (n_rf > n_fr ? pe_links_rf : pe_links)) {
             int u1 = kv.first.first, u2 = kv.first.second;
             if (kv.second >= 2 && !gap_bridges.count({u1, u2})) {
                 const std::string& s1 = unitig_seqs[u1];
