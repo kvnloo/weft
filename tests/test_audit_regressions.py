@@ -4579,3 +4579,72 @@ def test_v095_sr_denovo_cpp_and_python_post2opt_dust_prune_parity():
         assert set(r_c.paths) == set(r_p.paths), f"C++/Py mismatch on trial {trial}"
         if len(r_c.paths) > 1:
             assert min(r_c.abundances) >= 2.0 - 1e-6
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_paired_umi_assembly_ignores_read_names_and_record_order(strand):
+    """Fragments sharing a (cell, UMI) with equally long paths must not be ranked by read name or tied-coordinate BAM order."""
+    rng = np.random.default_rng(95)
+    exons = [(1000 + 600 * i, 1150 + 600 * i) for i in range(7)]
+    seq = rng.choice(list("ACGT"), size=6000)
+    for (_, d), (a, _) in zip(exons, exons[1:]):
+        seq[d:d + 2] = list("GT" if strand == "+" else "CT")
+        seq[a - 2:a] = list("AG" if strand == "+" else "AC")
+    isoforms = [exons, exons[:2] + exons[3:], exons[:4] + exons[5:]]
+
+    def blocks(iso, lo, hi):
+        out, off = [], 0
+        for s, e in iso:
+            a, b = max(lo, off), min(hi, off + e - s)
+            if a < b:
+                out.append((s + a - off, s + b - off))
+            off += e - s
+        return out
+
+    pairs = []
+    for cell in range(4):
+        for _ in range(30):
+            iso = isoforms[rng.choice(3, p=[0.5, 0.3, 0.2])]
+            umi = "".join(rng.choice(list("ACGT"), size=10))
+            for _ in range(6):
+                a = int(rng.integers(0, 150 * len(iso) - 320 + 1))
+                pairs.append((f"CELL{cell}", umi, blocks(iso, a, a + 100), blocks(iso, a + 220, a + 320), int(rng.integers(0, 3))))
+
+    with tempfile.TemporaryDirectory() as td:
+        fa = os.path.join(td, "g.fa")
+        with open(fa, "w") as f:
+            f.write(">chr1\n" + "".join(seq) + "\n")
+        hdr = pysam.AlignmentHeader.from_dict({"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 6000}]})
+
+        def assemble(tag, shuffle_seed=None):
+            recs = []
+            for i, (cell, umi, left, right, nm) in enumerate(pairs):
+                for bl, mate, flag in ((left, right, 0x63), (right, left, 0x93)):
+                    r = pysam.AlignedSegment(hdr)
+                    r.query_name, r.flag, r.reference_id, r.mapping_quality = f"{tag}{i}", flag, 0, 60
+                    r.reference_start, r.next_reference_id, r.next_reference_start = bl[0][0], 0, mate[0][0]
+                    r.query_sequence = "".join("".join(seq[s:e]) for s, e in bl)
+                    r.query_qualities = pysam.qualitystring_to_array("I" * 100)
+                    cig = [(0, bl[0][1] - bl[0][0])]
+                    for (_, p), (s, e) in zip(bl, bl[1:]):
+                        cig += [(3, s - p), (0, e - s)]
+                    r.cigartuples = cig
+                    for k, v in (("XS", strand), ("NM", nm), ("CB", cell), ("UB", umi)):
+                        r.set_tag(k, v)
+                    recs.append(r)
+            if shuffle_seed is not None:
+                recs = [recs[i] for i in np.random.default_rng(shuffle_seed).permutation(len(recs))]
+            recs.sort(key=lambda r: r.reference_start)
+            bam = os.path.join(td, f"{tag}.bam")
+            with pysam.AlignmentFile(bam, "wb", header=hdr) as out:
+                for r in recs:
+                    out.write(r)
+            txs = assemble_reference(bam, os.path.join(td, f"{tag}.gtf"), ref_fasta=fa, use_umi=True, threads=1)
+            return sorted((t.strand, tuple(t.exons), t.abundance) for t in txs)
+
+        base = assemble("read_")
+        chains = {tuple((p[1], n[0] - 1) for p, n in zip(ex, ex[1:])) for _, ex, _ in base}
+        assert chains >= {tuple((p[1], n[0]) for p, n in zip(iso, iso[1:])) for iso in isoforms}
+        for k in range(8):
+            assert assemble(f"renamed{k}_") == base, f"renaming reads changed the paired UMI assembly (tag {k})"
+            assert assemble(f"shuffled{k}_", shuffle_seed=k) == base, f"record order changed the paired UMI assembly (seed {k})"

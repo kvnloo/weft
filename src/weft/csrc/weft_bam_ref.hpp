@@ -1189,6 +1189,7 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             raw_meus.push_back({p1, p2, w_m, sb, eb, er, cid, ub, ul, false, static_cast<uint8_t>(std::min<int>(255, 2 * r0->bam_idx + 1))});
         }
     };
+    const size_t n_single_meus = raw_meus.size();
     std::vector<const BamReadRec*> rec_ptrs;
     std::vector<std::vector<PeFrag>> by_rec;
     for (size_t gi0 = 0; gi0 < pe_flat.size(); ) {
@@ -1304,6 +1305,34 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
         std::map<uint32_t, std::map<uint64_t, std::vector<const RawMeuRec*>>> by_cb_umi;
         for (const auto& m : raw_meus) {
             if (m.umi_len > 0) by_cb_umi[m.cell_id][m.umi_bits].push_back(&m);
+        }
+        // Paired records arrive in read-name-hash order. Rank them by nodes covered across both mates, then by a hash of
+        // alignment content: name-free, but still varying by fragment so ties do not pile every molecule onto one path.
+        if (raw_meus.size() > n_single_meus) {
+            std::vector<std::pair<uint64_t, const RawMeuRec*>> ranked;
+            std::vector<int> content;
+            for (auto& kv_cb : by_cb_umi) {
+                for (auto& kv_umi : kv_cb.second) {
+                    auto& recs = kv_umi.second;
+                    if (recs.size() < 2) continue;
+                    ranked.clear();
+                    for (const auto* m : recs) {
+                        content.assign({m->start_bp, m->end_bp});
+                        content.insert(content.end(), m->path.begin(), m->path.end());
+                        content.insert(content.end(), m->mate_path.begin(), m->mate_path.end());
+                        ranked.push_back({hash_str64(reinterpret_cast<const char*>(content.data()), content.size() * sizeof(int)), m});
+                    }
+                    std::sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) {
+                        const RawMeuRec &a = *x.second, &b = *y.second;
+                        size_t na = a.path.size() + a.mate_path.size(), nb = b.path.size() + b.mate_path.size();
+                        if (na != nb) return na > nb;
+                        if (x.first != y.first) return x.first < y.first;
+                        return std::tie(a.path, a.mate_path, a.err_rate, a.channel_id, a.is_single_mol_long, a.umi_len) <
+                               std::tie(b.path, b.mate_path, b.err_rate, b.channel_id, b.is_single_mol_long, b.umi_len);
+                    });
+                    for (size_t i = 0; i < recs.size(); ++i) recs[i] = ranked[i].second;
+                }
+            }
         }
         for (auto& kv_cb : by_cb_umi) {
             auto& cid = kv_cb.first; (void)cid;
