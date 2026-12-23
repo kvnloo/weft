@@ -1302,51 +1302,22 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                 if (first[static_cast<size_t>(jp) + i] != second[i]) return false;
             return true;
         };
+        // Paired records arrive in read-name order, so no step below may depend on which record of a UMI comes first.
+        // Components without paired records keep BAM order, and with it their existing first-record behaviour.
+        const bool has_pe = raw_meus.size() > n_single_meus;
+        // On an unstranded locus the contig orientation decides which mate fills `path`, so both mates count there.
+        const bool both_mates = has_pe && strand == '.';
+        auto path_len = [&](const RawMeuRec* r) { return both_mates ? std::max(r->path.size(), r->mate_path.size()) : r->path.size(); };
+        auto recs_compat = [&](const std::vector<const RawMeuRec*>& a, const std::vector<const RawMeuRec*>& b) -> bool {
+            if (!has_pe) return paths_compat(a[0]->path, b[0]->path);
+            for (const auto* x : a) for (const auto* y : b)
+                for (const auto* p : {&x->path, &x->mate_path}) for (const auto* q : {&y->path, &y->mate_path})
+                    if ((both_mates || (p == &x->path && q == &y->path)) && !paths_compat(*p, *q)) return false;
+            return true;
+        };
         std::map<uint32_t, std::map<uint64_t, std::vector<const RawMeuRec*>>> by_cb_umi;
         for (const auto& m : raw_meus) {
             if (m.umi_len > 0) by_cb_umi[m.cell_id][m.umi_bits].push_back(&m);
-        }
-        // Paired records arrive in read-name-hash order. Rank them by path.size() + mate_path.size(), then by a hash of
-        // alignment content: name-free, but still varying by molecule so ties do not pile up on one path. Span, UMI and
-        // 5'->3' node IDs do not change when the contig is shifted or reverse-complemented; without a strand the node IDs
-        // are genomic and mirror, so the smaller of the two orientations is hashed.
-        // This order picks the satellite representative and breaks ties. The consensus loop below still takes the longest
-        // `path` alone. The gate is per component: one without paired records keeps BAM order, so single-end-only BAMs are
-        // unaffected, while single-end records sharing a component with a paired record are sorted too.
-        if (raw_meus.size() > n_single_meus) {
-            std::vector<std::pair<uint64_t, const RawMeuRec*>> ranked;
-            std::vector<int> content, mirrored;
-            for (auto& kv_cb : by_cb_umi) {
-                for (auto& kv_umi : kv_cb.second) {
-                    auto& recs = kv_umi.second;
-                    if (recs.size() < 2) continue;
-                    ranked.clear();
-                    for (const auto* m : recs) {
-                        content = m->path;
-                        if (!m->mate_path.empty()) {
-                            content.push_back(-1);
-                            content.insert(content.end(), m->mate_path.begin(), m->mate_path.end());
-                        }
-                        if (strand != '+' && strand != '-') {
-                            mirrored.assign(content.rbegin(), content.rend());
-                            for (int& v : mirrored) if (v >= 0) v = n_nodes - 1 - v;
-                            if (mirrored < content) content.swap(mirrored);
-                        }
-                        content.insert(content.begin(), {m->end_bp - m->start_bp, static_cast<int>(m->umi_bits & 0xffffffffULL),
-                                                         static_cast<int>(m->umi_bits >> 32)});
-                        ranked.push_back({hash_str64(reinterpret_cast<const char*>(content.data()), content.size() * sizeof(int)), m});
-                    }
-                    std::sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) {
-                        const RawMeuRec &a = *x.second, &b = *y.second;
-                        size_t na = a.path.size() + a.mate_path.size(), nb = b.path.size() + b.mate_path.size();
-                        if (na != nb) return na > nb;
-                        if (x.first != y.first) return x.first < y.first;
-                        return std::tie(a.path, a.mate_path, a.err_rate, a.channel_id, a.is_single_mol_long, a.umi_len) <
-                               std::tie(b.path, b.mate_path, b.err_rate, b.channel_id, b.is_single_mol_long, b.umi_len);
-                    });
-                    for (size_t i = 0; i < recs.size(); ++i) recs[i] = ranked[i].second;
-                }
-            }
         }
         for (auto& kv_cb : by_cb_umi) {
             auto& cid = kv_cb.first; (void)cid;
@@ -1381,7 +1352,7 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
                             if (c_min < c_maj && !local_channel_mdl_branch_test(
                                     static_cast<double>(c_min), static_cast<double>(c_maj + c_min),
                                     0.005 * static_cast<double>(u_len), 0.05, 4, std::max<int>(static_cast<int>(umis.size()), 1))) {
-                                if (paths_compat(maj_recs[0]->path, min_recs[0]->path)) parent_of[probe] = u_maj;
+                                if (recs_compat(maj_recs, min_recs)) parent_of[probe] = u_maj;
                             }
                         }
                     }
@@ -1397,16 +1368,28 @@ static std::vector<RefAssembledTx> assemble_component_ref_cpp(
             double space = std::pow(4.0, static_cast<double>(std::min<uint8_t>(u_len, 12)));
             double frac = std::min(0.9999, static_cast<double>(m_obs) / space);
             double w_mol = (frac > 1e-6) ? (-std::log(1.0 - frac) / frac) : 1.0;
+            // Fragments of one molecule often tie for the longest `path`. Share the molecule's weight equally among them, then
+            // sum identical records in sorted order so that rounding does not depend on record order either.
+            auto key = [](const RawMeuRec* r) { return std::tie(r->path, r->mate_path, r->is_single_mol_long, r->channel_id); };
+            std::vector<const RawMeuRec*> tied;
             for (const auto& [root_u, grecs] : groups) {
-                const RawMeuRec* best = grecs[0];
                 int32_t s_min = grecs[0]->start_bp, e_max = grecs[0]->end_bp;
+                float er_min = grecs[0]->err_rate;
+                tied.clear();
                 for (const auto* r : grecs) {
-                    if (r->path.size() > best->path.size()) best = r;
+                    if (tied.empty() || path_len(r) > path_len(tied[0])) tied.assign(1, r);
+                    else if (has_pe && path_len(r) == path_len(tied[0])) tied.push_back(r);
                     s_min = std::min(s_min, r->start_bp);
                     e_max = std::max(e_max, r->end_bp);
+                    er_min = std::min(er_min, r->err_rate);
                 }
-                dedup_meus.push_back({best->path, best->mate_path, w_mol, s_min, e_max, best->err_rate,
-                                      cid, root_u, u_len, best->is_single_mol_long, best->channel_id});
+                std::sort(tied.begin(), tied.end(), [&](const auto* x, const auto* y) { return key(x) < key(y); });
+                for (size_t i = 0, j = 0; i < tied.size(); i = j) {
+                    while (j < tied.size() && key(tied[j]) == key(tied[i])) ++j;
+                    const RawMeuRec& r = *tied[i];
+                    const double w = w_mol * static_cast<double>(j - i) / static_cast<double>(tied.size());
+                    dedup_meus.push_back({r.path, r.mate_path, w, s_min, e_max, er_min, cid, root_u, u_len, r.is_single_mol_long, r.channel_id});
+                }
             }
         }
     } else {
