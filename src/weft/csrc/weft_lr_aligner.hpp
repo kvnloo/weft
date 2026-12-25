@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -16,6 +17,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #else
@@ -29,23 +33,16 @@ using std::string;
 using std::vector;
 
 static inline int b2i(char c) {
-    switch (c) {
-        case 'A':
-        case 'a':
-            return 0;
-        case 'C':
-        case 'c':
-            return 1;
-        case 'G':
-        case 'g':
-            return 2;
-        case 'T':
-        case 't':
-        case 'U':
-        case 'u':
-            return 3;
-    }
-    return -1;
+    static constexpr auto code = []() {
+        std::array<int8_t, 256> a{};
+        a.fill(-1);
+        a['A'] = a['a'] = 0;
+        a['C'] = a['c'] = 1;
+        a['G'] = a['g'] = 2;
+        a['T'] = a['t'] = a['U'] = a['u'] = 3;
+        return a;
+    }();
+    return code[(uint8_t)c];
 }
 static const char I2B[5] = "ACGT";
 static inline string revcomp(const string& s) {
@@ -63,12 +60,134 @@ static inline uint64_t mix(uint64_t x) {
     return x ^ (x >> 31);
 }
 
+// The clustering index needs only molecule length and orientation. Retain the
+// exact sequence and quality for materialization at an active locus, not a
+// second full uncompressed corpus alongside that index.
 struct Read {
-    string s;
-    string q;
-    string name;
-    int8_t tail = 0;
-    int8_t flip = 0;
+    string bases, qualities;
+    size_t n = 0, source = 0;
+    int8_t tail = 0, flip = 0;
+    uint8_t low = 0, width = 0;
+    bool plain = false;
+    enum : uint8_t { mask = 9, missing = 10 };
+    size_t size() const { return n; }
+
+    void pack(const string& s, const string& q) {
+        n = s.size();
+        plain = s.find('N') != string::npos;
+        if (plain) bases = s;
+        else {
+            // Most significant letter first: byte order preserves ASCII A<C<G<T.
+            bases.resize((n + 3) / 4);
+            size_t i = 0;
+            for (; i + 4 <= n; i += 4)
+                bases[i / 4] = (char)((b2i(s[i]) << 6) | (b2i(s[i+1]) << 4) |
+                                      (b2i(s[i+2]) << 2) | b2i(s[i+3]));
+            if (i < n) {
+                unsigned v = 0;
+                for (; i < n; ++i) v |= (unsigned)b2i(s[i]) << (6 - 2 * (i & 3));
+                bases.back() = (char)v;
+            }
+        }
+        qualities.clear();
+        if (q.empty()) { width = missing; return; }
+        std::array<size_t, 256> count{};
+        for (unsigned char x : q) ++count[x];
+        const unsigned mode = (unsigned)(std::max_element(count.begin(), count.end()) - count.begin());
+        if (count[mode] == n) { low = (uint8_t)mode; width = 0; return; }
+        low = 0;
+        while (!count[low]) ++low;
+        unsigned high = 255;
+        while (!count[high]) --high;
+        width = (uint8_t)std::bit_width(high - low);
+        const size_t packed = (width * n + 7) / 8, mark = (n + 7) / 8;
+        if (mark + n - count[mode] < packed) {
+            width = mask;
+            low = (uint8_t)mode;
+            qualities.assign(mark + n - count[mode], 0);
+            size_t next = mark;
+            for (size_t i = 0; i < n; ++i) {
+                if ((uint8_t)q[i] == low) continue;
+                qualities[i >> 3] |= (char)(1u << (i & 7));
+                qualities[next++] = q[i];
+            }
+        } else if (width == 8) qualities = q;
+        else {
+            qualities.resize(packed);
+            unsigned used = 0, word = 0;
+            size_t next = 0;
+            for (unsigned char x : q) {
+                word |= (unsigned)(x - low) << used;
+                used += width;
+                if (used >= 8) {
+                    qualities[next++] = (char)word;
+                    word >>= 8;
+                    used -= 8;
+                }
+            }
+            if (used) qualities[next] = (char)word;
+        }
+    }
+    string seq() const {
+        if (plain) return bases;
+        static constexpr auto bytes = []() {
+            std::array<std::array<char, 4>, 256> t{};
+            for (int i = 0; i < 256; ++i)
+                for (int j = 0; j < 4; ++j) t[i][j] = "ACGT"[(i >> (6 - 2 * j)) & 3];
+            return t;
+        }();
+        string s(n, ' ');
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4)
+            std::memcpy(s.data() + i, bytes[(uint8_t)bases[i / 4]].data(), 4);
+        if (i < n) std::memcpy(s.data() + i, bytes[(uint8_t)bases.back()].data(), n - i);
+        return s;
+    }
+    string qual() const {
+        if (width == missing) return {};
+        if (width == 8) return qualities;
+        string q(n, (char)low);
+        if (width == mask) {
+            size_t next = (n + 7) / 8;
+            for (size_t i = 0; i < n; ++i)
+                if ((uint8_t)qualities[i >> 3] & (1u << (i & 7))) q[i] = qualities[next++];
+        } else if (width) {
+            unsigned used = 0, word = 0;
+            size_t next = 0;
+            for (char& x : q) {
+                if (used < width) {
+                    word |= (unsigned)(uint8_t)qualities[next++] << used;
+                    used += 8;
+                }
+                x = (char)(low + (word & ((1u << width) - 1)));
+                word >>= width;
+                used -= width;
+            }
+        }
+        return q;
+    }
+    // Inputs are already normalized and tail-trimmed.
+    void canonical(string& s, string& q, bool stranded) {
+        if (!stranded) {
+            string rc = revcomp(s);
+            if (rc < s) {
+                s.swap(rc);
+                std::reverse(q.begin(), q.end());
+                flip ^= 1;
+                tail = -tail;
+            }
+        }
+        pack(s, q);
+    }
+    static bool before(const Read& a, const Read& b) {
+        if (a.n != b.n) return a.n > b.n;
+        if (a.plain != b.plain) return a.seq() < b.seq();
+        if (a.bases != b.bases) return a.bases < b.bases;
+        if (a.width != b.width || a.low != b.low || a.qualities != b.qualities) return a.qual() < b.qual();
+        if (a.tail != b.tail) return a.tail < b.tail;
+        if (a.flip != b.flip) return a.flip < b.flip;
+        return a.source < b.source;
+    }
 };
 
 struct Timer {
@@ -77,81 +196,70 @@ struct Timer {
 };
 
 // ---------------------------------------------------------------- seeds (open syncmers, reverse-complement symmetric)
-struct Seed {
-    uint64_t h;
-    uint32_t pos;
-    uint8_t rev;
-};
-static void get_seeds(const string& s, int k, int w, vector<Seed>& out) {
-    out.clear();
-    const int n = (int)s.size();
-    if (k < 7 || k > 31 || w < 1 || n < k) return;
-    const int w_eff = std::min(w, std::max(1, k - 5));
-    const int sm = k - w_eff + 1;
-    if (sm < 5 || sm > 31) return;
-    const uint64_t mk = (k < 32) ? ((1ULL << (2 * k)) - 1ULL) : ~0ULL;
-    const uint64_t ms = (sm < 32) ? ((1ULL << (2 * sm)) - 1ULL) : ~0ULL;
-    uint64_t f = 0, r = 0, fs = 0, rs = 0;
-    int valid = 0;
-    vector<uint64_t> sh(n, ~0ULL);
-    for (int i = 0; i < n; ++i) {
-        int b = b2i(s[i]);
-        if (b < 0) {
-            valid = 0;
-            f = r = fs = rs = 0;
-            continue;
-        }
-        f = ((f << 2) | (uint64_t)b) & mk;
-        r = (r >> 2) | ((uint64_t)(3 - b) << (2 * (k - 1)));
-        fs = ((fs << 2) | (uint64_t)b) & ms;
-        rs = (rs >> 2) | ((uint64_t)(3 - b) << (2 * (sm - 1)));
-        ++valid;
-        if (valid >= sm) sh[i] = mix(std::min(fs, rs));
-        if (valid < k) continue;
-        if (w_eff > 1) {  // s-mers end at i-w_eff+1..i ; middle one must be the minimum
-            int j0 = i - w_eff + 1;
-            if (j0 < 0) continue;
-            uint64_t mid = sh[i - (w_eff - 1) / 2];
-            bool ok = true;
-            for (int j = j0; j <= i; ++j)
-                if (sh[j] < mid) {
-                    ok = false;
-                    break;
-                }
-            if (!ok) continue;
-        }
-        // Low-complexity & homopolymer filter:
-        // Reject seeds with < 5 distinct dinucleotides, max single-base fraction > 0.70, or homopolymer run >= 6.
-        uint16_t dn = 0;
-        int bc[4] = {0, 0, 0, 0};
-        int cur_run = 0, max_run = 0, prev_b = -1;
-        uint64_t x = f;
-        for (int j = 0; j < k; ++j) {
-            int cb = (int)(x & 3ULL);
-            ++bc[cb];
-            if (cb == prev_b) { if (++cur_run > max_run) max_run = cur_run; }
-            else { cur_run = 1; if (cur_run > max_run) max_run = cur_run; prev_b = cb; }
-            prev_b = cb;
-            if (j + 1 < k) dn |= (uint16_t)(1u << (x & 15ULL));
-            x >>= 2;
-        }
-        if (__builtin_popcount(dn) < 5) continue;
-        int max_bc = std::max(std::max(bc[0], bc[1]), std::max(bc[2], bc[3]));
-        if (max_run >= 6 || max_bc * 10 > k * 7) continue;
-        // Period 2..6 tandem-repeat filter (rejects pure short-tandem-repeat seeds such as CAG/TTAGGG up to 1 base error).
-        bool periodic = false;
-        for (int p = 2; p <= 6 && p < k; ++p) {
-            if (k - p < 6) break;
-            uint64_t diff = (f ^ (f >> (2 * p))) & ((1ULL << (2 * (k - p))) - 1ULL);
-            uint64_t neq = (diff | (diff >> 1)) & 0x5555555555555555ULL;
-            if (__builtin_popcountll(neq) <= 1) { periodic = true; break; }
-        }
-        if (periodic) continue;
-        uint8_t rv = r < f;
-        out.push_back({mix(rv ? r : f), (uint32_t)(i - k + 1), rv});
+// Packed A,C,G,T words occupy even/odd bit planes. These are exactly the
+// per-base composition, homopolymer, dinucleotide and tandem tests, with
+// no collision-prone fingerprint of the sequence being tested.
+static inline bool complex_word(uint64_t f, int k, uint64_t mask) {
+    constexpr uint64_t even = 0x5555555555555555ULL;
+    const uint64_t pairs = mask & even;
+    uint64_t diff = f ^ (f >> 2);
+    uint64_t same = ~(diff | (diff >> 1)) & (pairs >> 2);
+    uint64_t two = same & (same >> 2);
+    if (two & (two >> 4) & (same >> 8)) return false;  // five equalities => run of six
+    auto count = [](uint64_t x) {
+        // x has one bit per two-bit letter. Sum into nibbles, bytes, then a word.
+        constexpr uint64_t m = 0x3333333333333333ULL;
+        x = (x & m) + ((x >> 2) & m);
+        x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+        return (int)((x * 0x0101010101010101ULL) >> 56);
+    };
+    uint64_t a = f & pairs, b = (f >> 1) & pairs;
+    int t = count(a & b), g = count(b) - t, c = count(a) - t;
+    int mx = std::max(std::max(t, g), std::max(c, k - t - g - c));
+    if (mx * 10 > k * 7) return false;
+    // Each six-letter lookup covers five adjacent pairs. Overlap at the
+    // final lookup is harmless because the aggregation is set union.
+    static constexpr auto table = []() {
+        std::array<uint16_t, 1 << 12> t{};
+        for (int i = 0; i < (int)t.size(); ++i)
+            for (int j = 0; j < 5; ++j) t[i] |= (uint16_t)(1u << ((i >> (j * 2)) & 15));
+        return t;
+    }();
+    uint16_t dn = table[f >> (2 * (k - 6))];
+    for (int j = 0; j < k - 6; j += 5) dn |= table[(f >> (2 * j)) & 4095];
+    for (int j = 0; j < 4; ++j) dn &= (uint16_t)(dn - 1);
+    if (!dn) return false;
+    for (int p = 2; p <= 6 && k - p >= 6; ++p) {
+        uint64_t d = f ^ (f >> (2 * p));
+        uint64_t neq = (d | (d >> 1)) & (pairs >> (2 * p));
+        if (!(neq & (neq - 1))) return false;
     }
+    return true;
 }
 
+template<class Emit>
+static void syncmers(const string& s, int k, int w, Emit emit) {
+    const int n = (int)s.size();
+    if (k < 7 || k > 31 || w < 1 || n < k) return;
+    const int width = std::min(w, k - 5), sm = k - width + 1;
+    const uint64_t mk = (1ULL << (2 * k)) - 1, ms = (1ULL << (2 * sm)) - 1;
+    uint64_t f = 0, r = 0;
+    int valid = 0;
+    vector<uint64_t> sh(n);
+    for (int i = 0; i < n; ++i) {
+        int b = b2i(s[i]);
+        if (b < 0) { f = r = valid = 0; continue; }
+        f = ((f << 2) | (uint64_t)b) & mk;
+        r = (r >> 2) | ((uint64_t)(3 - b) << (2 * (k - 1)));
+        if (++valid >= sm) sh[i] = mix(std::min(f & ms, r >> (2 * (width - 1))));
+        if (valid < k) continue;
+        uint64_t mid = sh[i - (width - 1) / 2];
+        int j = i - width + 1;
+        for (; j <= i && sh[j] >= mid; ++j) {}
+        if (j <= i || !complex_word(f, k, mk)) continue;
+        emit(std::min(r, f), (uint32_t)(i - k + 1), (uint8_t)(r < f));
+    }
+}
 // ---------------------------------------------------------------- poly(A) handling
 // maximal-scoring suffix under a tail model; returns tail length
 static int tail_len(const string& s, char A, bool at_end) {
@@ -168,6 +276,27 @@ static int tail_len(const string& s, char A, bool at_end) {
         if (sc < best - 15) break;
     }
     return best >= 9.0 ? bl : 0;
+}
+
+static inline void prepare_read(Read& r, string& s, string& q, bool stranded) {
+    for (char& c : s) {
+        int b = b2i(c);
+        c = b >= 0 ? I2B[b] : 'N';
+    }
+    int ta = tail_len(s, 'A', true);
+    int tt = stranded ? 0 : tail_len(s, 'T', false);
+    if (ta + tt + 50 > (int)s.size()) return;
+    if (q.size() != s.size()) q.clear();
+    if (ta) {
+        s.resize(s.size() - ta);
+        if (!q.empty()) q.resize(s.size());
+    }
+    if (tt) {
+        s.erase(0, tt);
+        if (!q.empty()) q.erase(0, tt);
+    }
+    r.tail = stranded ? (ta > 0 ? 1 : 0) : ((ta > tt) ? 1 : (tt > ta ? -1 : 0));
+    r.canonical(s, q, stranded);
 }
 
 // ---------------------------------------------------------------- banded DP kernels
@@ -198,78 +327,172 @@ struct DP {
     vector<int> ri, rj;
     vector<int> cj_s, cj_i;
     int rows = 0;
-    inline int at(int i, int j) const {
-        int d = j - i - lo;
-        return (d < 0 || d >= W) ? NEG : sc[(size_t)i * W + d];
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    vector<int16_t> scores;
+    vector<char> target;
+    // Z(i,j) = score(i,j) - GP*(i+j): both gaps have zero cost and
+    // a diagonal earns MA-2*GP or MM-2*GP. All Z are nonnegative. Each
+    // row is now a prefix maximum over independent diagonal/vertical
+    // proposals. Traceback still prefers diagonal, horizontal, vertical.
+    template<bool Fixed>
+    __attribute__((target("avx2")))
+    void scan(const char* q, int q0, const char* t, int t0, int dir, int band, int xdrop) {
+        constexpr int V = 16;
+        const int pitch = W + V;
+        scores.resize(2 * (size_t)pitch);
+        int16_t* P = scores.data();
+        int16_t* R = P + pitch;
+        std::fill_n(P, pitch, 0);
+        target.resize(n + V);
+        if (dir > 0) std::copy_n(t + t0, n, target.begin());
+        else std::reverse_copy(t + t0 - n, t + t0, target.begin());
+        std::fill_n(bt.data() + band, std::min(n, band) + 1, 3);
+        bt[band] = 0;
+        ri[0] = rj[0] = 0;
+        const __m256i one = _mm256_set1_epi16(1);
+        const __m256i two = _mm256_set1_epi16(2);
+        const __m256i indices = _mm256_setr_epi16(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+        const __m256i last = _mm256_set1_epi16(0x0f0e);
+        const __m256i low = _mm256_set1_epi16(INT16_MIN);
+        int best = 0;
+        rows = 1;
+        for (int i = 1; i <= m; ++i) {
+            uint8_t* B = &bt[(size_t)i * W];
+            const int left = std::max(0, band - i + 1), right = std::min(W - 1, n + band - i);
+            int rb = NEG, rbj = -1;
+            if (i <= band) {
+                R[left - 1] = 0;
+                B[left - 1] = 2;
+                rb = i * GP;
+                rbj = 0;
+            }
+            P[W] = 0;
+            const __m256i a = _mm256_set1_epi16((uint8_t)(dir > 0 ? q[q0+i-1] : q[q0-i]));
+            __m256i prior = _mm256_setzero_si256(), carry = prior, hi = low, pos = prior;
+            for (int d = left; d <= right; d += V) {
+                const int j = i - band + d;
+                __m128i b = _mm_loadu_si128((const __m128i*)&target[j - 1]);
+                __m256i eq = _mm256_cmpeq_epi16(a, _mm256_cvtepu8_epi16(b));
+                __m256i gain = _mm256_blendv_epi8(_mm256_set1_epi16(MM-2*GP), _mm256_set1_epi16(MA-2*GP), eq);
+                __m256i diag = _mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(P+d)), gain);
+                __m256i z = _mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(P+d+1)), diag);
+                z = _mm256_max_epi16(z, _mm256_slli_si256(z, 2));
+                z = _mm256_max_epi16(z, _mm256_slli_si256(z, 4));
+                z = _mm256_max_epi16(z, _mm256_slli_si256(z, 8));
+                __m256i tails = _mm256_shuffle_epi8(z, last);
+                z = _mm256_max_epi16(z, _mm256_max_epi16(carry, _mm256_permute2x128_si256(tails, tails, 0x08)));
+                carry = _mm256_shuffle_epi8(_mm256_permute2x128_si256(z, z, 0x11), last);
+                _mm256_storeu_si256((__m256i*)(R+d), z);
+                __m256i hor = _mm256_alignr_epi8(z, _mm256_permute2x128_si256(prior, z, 0x21), 14);
+                prior = z;
+                __m256i code = _mm256_sub_epi16(two, _mm256_cmpeq_epi16(z, hor));
+                code = _mm256_blendv_epi8(code, one, _mm256_cmpeq_epi16(z, diag));
+                __m128i dir8 = _mm_packus_epi16(_mm256_castsi256_si128(code), _mm256_extracti128_si256(code,1));
+                // The last store may spill into the next row's not-yet-used
+                // padding. That row is computed afterwards; the allocation
+                // includes a vector of padding after the final row.
+                _mm_storeu_si128((__m128i*)(B+d), dir8);
+                if constexpr (!Fixed) {
+                    __m256i js = _mm256_add_epi16(indices, _mm256_set1_epi16(j));
+                    __m256i pen = _mm256_mullo_epi16(_mm256_add_epi16(js, _mm256_set1_epi16(i)), _mm256_set1_epi16(GP));
+                    __m256i v = _mm256_add_epi16(z, pen);
+                    __m256i pad = _mm256_cmpgt_epi16(indices, _mm256_set1_epi16(right - d));
+                    v = _mm256_blendv_epi8(v, low, pad);
+                    pos = _mm256_blendv_epi8(pos, js, _mm256_cmpgt_epi16(v, hi));
+                    hi = _mm256_max_epi16(v, hi);
+                }
+            }
+            rows = i + 1;
+            if constexpr (!Fixed) {
+                if (left <= right) {
+                    __m128i h = _mm_max_epi16(_mm256_castsi256_si128(hi), _mm256_extracti128_si256(hi,1));
+                    // XOR maps descending signed values to ascending unsigned.
+                    __m128i u = _mm_minpos_epu16(_mm_xor_si128(h, _mm_set1_epi16(0x7fff)));
+                    int s = (int16_t)(_mm_extract_epi16(u,0) ^ 0x7fff);
+                    if (s > rb) {
+                        rb = s;
+                        __m256i selected = _mm256_cmpeq_epi16(hi, _mm256_set1_epi16(rb));
+                        pos = _mm256_blendv_epi8(_mm256_set1_epi16(-1),pos,selected);
+                        __m128i j = _mm_min_epu16(_mm256_castsi256_si128(pos), _mm256_extracti128_si256(pos,1));
+                        rbj = _mm_extract_epi16(_mm_minpos_epu16(j),0);
+                    }
+                }
+                ri[i] = rb;
+                rj[i] = rbj;
+                best = std::max(best, rb);
+                if (xdrop > 0 && rb < best - xdrop) break;
+            }
+            std::swap(P,R);
+        }
     }
+#endif
+    // Only traceback uses old cells, and it needs their directions, not scores.
+    template<bool Fixed = false>
     void ext(const char* q, int q0, int m_, const char* t, int t0, int n_, int dir, int band, int xdrop, bool cols = false) {
         m = m_;
         n = n_;
         lo = -band;
         W = 2 * band + 1;
-        sc.assign((size_t)(m + 1) * W, NEG);
-        bt.assign((size_t)(m + 1) * W, 0);
-        ri.assign(m + 1, NEG);
-        rj.assign(m + 1, -1);
+        const size_t space = (size_t)(m + 1) * W + 16;
+        if (bt.size() < space) bt.resize(space);
+        ri.resize(m + 1);
+        rj.resize(m + 1);
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+        // Narrow integers only when both the largest attainable Z and
+        // the gap-only score (including vector padding) fit exactly.
+        if (!cols && n >= 16 && (int64_t)(MA-2*GP)*std::min(n,m) <= INT16_MAX &&
+            -(int64_t)GP * ((int64_t)m+n+16) <= INT16_MAX && __builtin_cpu_supports("avx2")) {
+            scan<Fixed>(q, q0, t, t0, dir, band, xdrop);
+            return;
+        }
+#endif
+        sc.resize(2 * (size_t)(W + 1));
         if (cols) {
             cj_s.assign(n + 1, NEG);
             cj_i.assign(n + 1, -1);
         }
-        rows = 0;
+        int* P = sc.data();
+        int* R = P + W + 1;
+        const int first_end = std::min(n, band);
+        for (int j = 0; j <= first_end; ++j) {
+            P[j + band] = GP * j;
+            bt[j + band] = j ? 3 : 0;
+            if (cols) { cj_s[j] = P[j + band]; cj_i[j] = 0; }
+        }
+        ri[0] = rj[0] = 0;
+        rows = 1;
         int best = 0;
-        for (int i = 0; i <= m; ++i) {
-            int* R = &sc[(size_t)i * W];
+        for (int i = 1; i <= m; ++i) {
             uint8_t* B = &bt[(size_t)i * W];
-            const int* P = i ? &sc[(size_t)(i - 1) * W] : nullptr;
+            int left = std::max(0, band - i), right = std::min(W - 1, n + band - i);
             int rb = NEG, rbj = -1;
-            for (int d = std::max(0, -(i + lo)); d < W; ++d) {
-                int j = i + lo + d;
-                if (j > n) break;
-                int v = NEG;
-                uint8_t b = 0;
-                if (i == 0 && j == 0) {
-                    v = 0;
-                    b = 0;
-                } else {
-                    if (i > 0 && j > 0 && P[d] > NEG / 2) {
-                        char a = dir > 0 ? q[q0 + i - 1] : q[q0 - i], c = dir > 0 ? t[t0 + j - 1] : t[t0 - j];
-                        int x = P[d] + (a == c ? MA : MM);
-                        if (x > v) {
-                            v = x;
-                            b = 1;
-                        }
-                    }
-                    if (j > 0 && d > 0 && R[d - 1] > NEG / 2) {
-                        int x = R[d - 1] + GP;
-                        if (x > v) {
-                            v = x;
-                            b = 3;
-                        }
-                    }
-                    if (i > 0 && d + 1 < W && P[d + 1] > NEG / 2) {
-                        int x = P[d + 1] + GP;
-                        if (x > v) {
-                            v = x;
-                            b = 2;
-                        }
-                    }
-                }
-                R[d] = v;
-                B[d] = b;
-                if (v > rb) {
-                    rb = v;
-                    rbj = j;
-                }
-                if (cols && v > cj_s[j]) {
-                    cj_s[j] = v;
-                    cj_i[j] = i;
-                }
+            if (i <= band) {
+                R[left] = rb = i * GP;
+                B[left++] = 2;
+                rbj = 0;
+            }
+            // Within this interval the diagonal always exists; only at the
+            // band edges can the horizontal or vertical predecessor be absent.
+            P[W] = NEG;
+            int prev = rb;
+            char a = dir > 0 ? q[q0 + i - 1] : q[q0 - i];
+            for (int d = left; d <= right; ++d) {
+                const int j = i - band + d;
+                const char c = dir > 0 ? t[t0 + j - 1] : t[t0 - j];
+                const int diagonal = P[d] + (a == c ? MA : MM);
+                const int horizontal = prev + GP, vertical = P[d + 1] + GP;
+                int v = std::max(diagonal, std::max(horizontal, vertical));
+                R[d] = prev = v;
+                B[d] = v == diagonal ? 1 : (v == horizontal ? 3 : 2);
+                if (v > rb) { rb = v; rbj = j; }
+                if (cols && v > cj_s[j]) { cj_s[j] = v; cj_i[j] = i; }
             }
             ri[i] = rb;
             rj[i] = rbj;
             rows = i + 1;
             if (rb > best) best = rb;
             if (xdrop > 0 && rb < best - xdrop) break;
+            std::swap(P, R);
         }
     }
     // traceback from (i,j) to (0,0); appended in forward order of the walk (caller reverses when dir>0)
@@ -332,11 +555,17 @@ struct PG {
             if (key[s] == ~0ULL) {
                 key[s] = f;
                 head[s] = tail[s] = p;
+                nxt[p] = -2;
             } else {
                 nxt[tail[s]] = p;
                 tail[s] = p;
             }
         }
+        // A negative next still terminates a posting list. Values below -1
+        // also encode -(r+1), where r consecutive words including this one
+        // are all unique. The last occurrence of a repeated word stays -1.
+        for (int i = n - 2; i >= 0; --i)
+            if (nxt[i] == -2 && nxt[i+1] < -1) nxt[i] = nxt[i+1] - 1;
     }
     int find(uint64_t f) const {
         if (key.empty()) return -1;
@@ -395,17 +624,17 @@ struct Aln {
 struct Ctx {
     DP d1, d2;
     vector<Anc> a;
-    vector<pair<int64_t, int>> raw;
-    vector<double> f;
+    vector<size_t> last;
+    vector<double> f, prefix;
     vector<int> pv;
     vector<Cig> r1, r2;
 };
 
 static inline double gapcost(int g) {
     if (g <= 0) return 0;
-    double lin = 0.5 * g;
-    double lg = 10.0 + std::log2((double)g);
-    return lin < lg ? lin : lg;
+    // min(g/2, 10 + log2(g)) crosses between 29 and 30 and stays logarithmic.
+    if (g < 30) return 0.5 * g;
+    return 10.0 + std::log2((double)g);
 }
 
 // D = minimum length of a structural (non-sequencing-error) gap. th = max tolerated error fraction in an aligned gap block
@@ -414,8 +643,23 @@ static void align_read(const string& q, const PG& pg, int D, double th, Ctx& cx,
     const string& S = pg.S;
     const int k = pg.k, n = (int)q.size();
     if (n < k || (int)S.size() < k) return;
-    auto& raw = cx.raw;
-    raw.clear();
+    auto& A = cx.a;
+    A.clear();
+    // On a given diagonal hits arrive in increasing query order. Merge
+    // their intervals immediately; only the resulting anchors need sorting.
+    // Validate the index and the diagonal so a previous alignment's slots
+    // can be left in place without clearing a template-length array.
+    auto& last = cx.last;
+    if (last.size() < q.size() + S.size()) last.resize(q.size() + S.size());
+    auto hit = [&](int p, int t, int len) {
+        size_t& x = last[(size_t)(n - p) + t];
+        if (x < A.size() && A[x].t - A[x].q == t - p && p <= A[x].q + A[x].len)
+            A[x].len = p + len - A[x].q;
+        else {
+            x = A.size();
+            A.push_back({p, t, len});
+        }
+    };
     uint64_t mk = (1ULL << (2 * k)) - 1, f = 0;
     int v = 0;
     for (int i = 0; i < n; ++i) {
@@ -430,28 +674,29 @@ static void align_read(const string& q, const PG& pg, int D, double th, Ctx& cx,
         int p = i - k + 1;
         if (stride > 1 && p % stride) continue;
         int t = pg.find(f);
-        int c = 0;
-        while (t >= 0 && c < 24) {
-            raw.push_back({(int64_t)(t - p), p});
-            t = pg.nxt[t];
-            ++c;
+        if (t < 0) continue;
+        if (stride == 1 && pg.nxt[t] < -2) {
+            // Every skipped word has exactly one hit and is on this
+            // diagonal. At a mismatch or repetition resume the full scan.
+            const int limit = std::min(n - i - 1, -pg.nxt[t] - 2);
+            int z = 0;
+            while (z < limit && q[i + z + 1] == S[t + k + z]) ++z;
+            hit(p, t, k + z);
+            for (int j = i + 1 + std::max(0, z-k); j <= i + z; ++j) f = (f << 2) | b2i(q[j]);
+            f &= mk;
+            i += z;
+        } else {
+            for (int c = 0; t >= 0 && c < 24; ++c, t = pg.nxt[t]) hit(p, t, k);
         }
     }
-    if (raw.empty()) return;
-    std::sort(raw.begin(), raw.end());
-    auto& A = cx.a;
-    A.clear();
-    for (auto& x : raw) {
-        int dg = (int)x.first, p = x.second;
-        if (!A.empty() && A.back().t - A.back().q == dg && p <= A.back().q + A.back().len) A.back().len = p + k - A.back().q;
-        else A.push_back({p, p + dg, k});
-    }
+    if (A.empty()) return;
     std::sort(A.begin(), A.end(), [](const Anc& a, const Anc& b) {
         if (a.t != b.t) return a.t < b.t;
         return a.q < b.q;
     });
     const int na = (int)A.size();
-    cx.f.assign(na, 0);
+    cx.f.resize(na);
+    cx.prefix.resize(na);
     cx.pv.assign(na, -1);
     int bi = -1;
     double bs = 0;
@@ -461,6 +706,9 @@ static void align_read(const string& q, const PG& pg, int D, double th, Ctx& cx,
         int bp = -1;
         const Anc& x = A[i];
         for (int j = i - 1; j >= 0 && j >= i - LB; --j) {
+            // Even a full-length extension with no gap cannot beat this score.
+            // Predecessors are visited in decreasing order; ties never replace it.
+            if (cx.prefix[j] + x.len <= bst) break;
             const Anc& y = A[j];
             if (y.q >= x.q || y.t >= x.t) continue;
             int qe = y.q + y.len, te = y.t + y.len;
@@ -475,6 +723,7 @@ static void align_read(const string& q, const PG& pg, int D, double th, Ctx& cx,
             }
         }
         cx.f[i] = bst;
+        cx.prefix[i] = std::max(bs, bst);
         cx.pv[i] = bp;
         if (bst > bs) {
             bs = bst;
@@ -553,7 +802,16 @@ static void align_read(const string& q, const PG& pg, int D, double th, Ctx& cx,
         int df = dt - dq;
         if (std::abs(df) < D && std::max(dq, dt) <= 4000) {
             int mx = std::max(dq, dt), band = std::min({mx, 400, std::abs(df) + 12 + mx / 6});
-            cx.d1.ext(Q, q0, dq, T, t0, dt, 1, band, 0);
+            if (dq == dt) {
+                int diff = 0;
+                for (int z = 0; z < dq && diff < 2; ++z) diff += Q[q0 + z] != T[t0 + z];
+                // Replacing one match by two gaps costs 8, a mismatch costs 5.
+                if (diff <= 1 && !(dq >= D && diff > th * mx)) {
+                    push(out.c, OM, dq + c2[x + 1].len);
+                    continue;
+                }
+            }
+            cx.d1.ext<true>(Q, q0, dq, T, t0, dt, 1, band, 0);
             cx.r1.clear();
             cx.d1.tb(dq, dt, cx.r1);
             int bad = 0;

@@ -25,6 +25,7 @@ ext_modules = [
             "src/weft/csrc/weft_lr_aligner.hpp",
             "src/weft/csrc/weft_lr_consensus.hpp",
             "src/weft/csrc/weft_lr_layout.hpp",
+            "src/weft/csrc/weft_lr_sync.hpp",
         ],
         libraries=["z"],
         language="c++",

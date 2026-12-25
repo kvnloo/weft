@@ -2488,8 +2488,17 @@ static DeNovoStats run_denovo_pipeline(
     int stranded_mode
 ) {
     DeNovoStats stats;
+    // Calibration also runs in parallel. Resolve the request before it
+    // starts and restore the caller's thread setting on every return.
+    n_threads = denovo_threads(n_threads);
 #ifdef _OPENMP
-    if (n_threads > 0) omp_set_num_threads(n_threads);
+    struct OmpThreadGuard {
+        int prev;
+        explicit OmpThreadGuard(int nt) : prev(omp_get_max_threads()) {
+            if (nt > 0) omp_set_num_threads(nt);
+        }
+        ~OmpThreadGuard() { omp_set_num_threads(prev); }
+    } omp_guard(n_threads);
 #endif
     if (r1_files.empty()) { stats.status = -2; return stats; }
     bool is_paired = !r2_files.empty();
@@ -2522,7 +2531,17 @@ static DeNovoStats run_denovo_pipeline(
 
     auto _t_dn_start = std::chrono::steady_clock::now();
     auto _t_pass = _t_dn_start;
-    // Pass 0 (O(1)-RAM Streaming Calibration): 14-bit HLL + 1/64-subsampled exact solid 21-mer sketch + reservoir read lengths
+    // Pass 0: streaming HLL and solid-word sketch, length histogram and routing sample.
+    // A single-end stream may also populate a compact cache for the layout engine.
+    constexpr size_t LR_MIN_LENGTH = 250;
+    std::vector<wl::Read> lr_reads;
+    constexpr uint64_t bloom_start = 5000000ULL;
+    auto bloom_width = [](double distinct) {
+        double target_slots = std::max(static_cast<double>(1ULL << 25), 32.0 * distinct);
+        size_t bits = 22;
+        while (bits < 34 && static_cast<double>(1ULL << bits) < target_slots) ++bits;
+        return bits;
+    };
     HyperLogLog14 hll_raw;
     uint64_t n_bp = 0, n_reads_total = 0;
     // Exact zero-hash Pass-0 read-length histogram (100% deterministic over all reads)
@@ -2536,7 +2555,7 @@ static DeNovoStats run_denovo_pipeline(
     auto seq_content_hash = [](const std::string& s, bool canonical_rc) -> uint64_t {
         uint64_t hf = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
         for (char c : s) {
-            int b = base_to_2bit(c);
+            int b = wl::b2i(c);
             hf ^= static_cast<uint64_t>(b + 2);
             hf *= 1099511628211ULL;
         }
@@ -2544,7 +2563,7 @@ static DeNovoStats run_denovo_pipeline(
         if (!canonical_rc) return h1;
         uint64_t hr = 14695981039346656037ULL ^ static_cast<uint64_t>(s.size());
         for (size_t i = s.size(); i > 0; --i) {
-            int b = base_to_2bit(s[i - 1]);
+            int b = wl::b2i(s[i - 1]);
             int br = (b >= 0) ? (3 - b) : -1;
             hr ^= static_cast<uint64_t>(br + 2);
             hr *= 1099511628211ULL;
@@ -2559,7 +2578,7 @@ static DeNovoStats run_denovo_pipeline(
     constexpr int K_SKETCH = 21;
     constexpr uint64_t KM_SKETCH_MASK = (1ULL << (2 * K_SKETCH)) - 1ULL;
 
-    auto scan_pass0 = [&](const std::string& r) {
+    auto scan_pass0 = [&](const std::string& r, uint64_t ch) {
         ++n_reads_total;
         n_bp += r.size();
         if (r.size() < 8192) ++len_hist_fast[r.size()];
@@ -2567,7 +2586,6 @@ static DeNovoStats run_denovo_pipeline(
         ++len_hist_tot;
         if (!is_paired) {
             bool is_uns = (stranded_mode == 0 || stranded_mode == 3);
-            uint64_t ch = seq_content_hash(r, is_uns);
             if ((seq_kmv.size() < 4096 || ch < seq_kmv.top().first) && seq_kmv_seen.find(ch) == seq_kmv_seen.end()) {
                 std::string rs = lr_norm_dna(r);
                 if (is_uns) {
@@ -2579,36 +2597,117 @@ static DeNovoStats run_denovo_pipeline(
                 seq_kmv.push({ch, std::move(rs)});
             }
         }
-        uint64_t km = 0;
-        int valid = 0;
-        for (char c : r) {
-            int b = base_to_2bit(c);
-            if (b < 0) { valid = 0; km = 0; continue; }
-            km = ((km << 2) | static_cast<uint64_t>(b)) & KM_SKETCH_MASK;
-            if (++valid >= K_SKETCH) {
-                uint64_t ck = canonical_kmer(km, K_SKETCH);
-                uint64_t h = splitmix64(ck);
-                hll_raw.add_hash(h);
-                if ((h & 63ULL) == 0ULL) {
-                    ++sub_obs_total;
-                    uint64_t s1 = (h >> 6) & SUB_MASK;
-                    uint64_t s2 = splitmix64(ck ^ 0x517cc1b727220a95ULL) & SUB_MASK;
-                    uint8_t c1v = (sub_sketch[s1 >> 2] >> ((s1 & 3) * 2)) & 3;
-                    uint8_t c2v = (sub_sketch[s2 >> 2] >> ((s2 & 3) * 2)) & 3;
-                    uint8_t mn_before = std::min(c1v, c2v);
-                    if (c1v < 3) sub_sketch[s1 >> 2] = static_cast<uint8_t>((sub_sketch[s1 >> 2] & ~(3 << ((s1 & 3) * 2))) | ((c1v + 1) << ((s1 & 3) * 2)));
-                    if (c2v < 3) sub_sketch[s2 >> 2] = static_cast<uint8_t>((sub_sketch[s2 >> 2] & ~(3 << ((s2 & 3) * 2))) | ((c2v + 1) << ((s2 & 3) * 2)));
-                    if (mn_before == 1) ++sub_solid_distinct;
-                    if (mn_before >= 1) ++sub_obs_solid;
+    };
+
+    // Hash and collect in parallel. Register maxima commute; the count-min
+    // sketch does not, so replay its sampled words in the exact stream order.
+    auto scan_chunk = [&](const std::vector<std::string>& chunk, std::vector<std::string>* qualities, auto&& read_next) {
+        if (chunk.empty()) return;
+        const int io = !is_paired;
+        const int groups = std::max(1, omp_get_max_threads() - io);
+        const size_t first = lr_reads.size();
+        if (qualities) lr_reads.resize(first + chunk.size());
+        const bool is_uns = stranded_mode == 0 || stranded_mode == 3;
+        std::vector<uint64_t> seq_hash(chunk.size());
+        std::vector<HyperLogLog14> regs(groups);
+        std::vector<std::vector<uint64_t>> sampled(groups);
+#pragma omp parallel for schedule(static)
+        for (int z = -io; z < groups; ++z) {
+            if (z == -1) { read_next(); continue; }
+            size_t a = z * chunk.size() / groups, b = (z + 1) * chunk.size() / groups;
+            for (size_t i = a; i < b; ++i) {
+                const std::string& r = chunk[i];
+                if (!is_paired) seq_hash[i] = seq_content_hash(r, is_uns);
+                if (qualities) {
+                    std::string copy = r;
+                    wl::prepare_read(lr_reads[first + i], copy, (*qualities)[i], !is_uns);
                 }
+                uint64_t km = 0, rc = 0;
+                int valid = 0;
+                for (char c : r) {
+                    int base = wl::b2i(c);
+                    if (base < 0) { valid = 0; km = rc = 0; continue; }
+                    km = ((km << 2) | (uint64_t)base) & KM_SKETCH_MASK;
+                    rc = (rc >> 2) | ((uint64_t)(3 - base) << (2 * (K_SKETCH - 1)));
+                    if (++valid < K_SKETCH) continue;
+                    uint64_t ck = std::min(km, rc), h = splitmix64(ck);
+                    regs[z].add_hash(h);
+                    if ((h & 63ULL) == 0ULL) sampled[z].push_back(ck);
+                }
+            }
+        }
+        for (size_t i = 0; i < chunk.size(); ++i) scan_pass0(chunk[i], seq_hash[i]);
+        for (int z = 0; z < groups; ++z) {
+            for (size_t i = 0; i < hll_raw.regs.size(); ++i)
+                hll_raw.regs[i] = std::max(hll_raw.regs[i], regs[z].regs[i]);
+            for (uint64_t ck : sampled[z]) {
+                uint64_t h = splitmix64(ck);
+                ++sub_obs_total;
+                uint64_t s1 = (h >> 6) & SUB_MASK;
+                uint64_t s2 = splitmix64(ck ^ 0x517cc1b727220a95ULL) & SUB_MASK;
+                uint8_t c1v = (sub_sketch[s1 >> 2] >> ((s1 & 3) * 2)) & 3;
+                uint8_t c2v = (sub_sketch[s2 >> 2] >> ((s2 & 3) * 2)) & 3;
+                uint8_t mn_before = std::min(c1v, c2v);
+                if (c1v < 3) sub_sketch[s1 >> 2] = static_cast<uint8_t>((sub_sketch[s1 >> 2] & ~(3 << ((s1 & 3) * 2))) | ((c1v + 1) << ((s1 & 3) * 2)));
+                if (c2v < 3) sub_sketch[s2 >> 2] = static_cast<uint8_t>((sub_sketch[s2 >> 2] & ~(3 << ((s2 & 3) * 2))) | ((c2v + 1) << ((s2 & 3) * 2)));
+                if (mn_before == 1) ++sub_solid_distinct;
+                if (mn_before >= 1) ++sub_obs_solid;
             }
         }
     };
 
-    int rc0 = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
-        for (const auto& s : c1) scan_pass0(s);
-        for (const auto& s : c2) scan_pass0(s);
-    });
+    // Double buffer one file at a time. Estimation always uses the original
+    // untrimmed records. Keep a provisional copy only while the prefix median
+    // is in the long-read range. This affects I/O, never routing: if the cache
+    // was discarded and the full-stream test chooses layout, reread as below.
+    auto scan_single = [&]() -> int {
+        std::vector<std::string> a, b, qa, qb;
+        bool cache = true;
+        uint64_t n_short = 0;
+        size_t packed = 0;
+        auto discard = [&] {
+            std::vector<wl::Read>().swap(lr_reads);
+            cache = false;
+        };
+        for (auto& file : r1_files) {
+            StreamingSeqReader sr;
+            if (!sr.open(file)) return -2;
+            auto read_next = [&]() {
+                sr.read_chunk(b, 4096, &qb);
+                if (stranded_mode == 2) {
+                    for (auto& s : b) s = revcomp_str(s);
+                    for (auto& q : qb) std::reverse(q.begin(), q.end());
+                }
+            };
+            read_next();
+            while (!b.empty()) {
+                a.swap(b);
+                qa.swap(qb);
+                if (cache) {
+                    for (auto& r : a) n_short += r.size() < LR_MIN_LENGTH;
+                    if (n_short > (n_reads_total + a.size()) / 2) discard();
+                }
+                const size_t first = lr_reads.size();
+                scan_chunk(a, cache ? &qa : nullptr, read_next);
+                if (cache) {
+                    // The graph route streams its input. Bound speculative
+                    // storage by the space its counting filter would take
+                    // on this prefix (plus at most one input block).
+                    for (size_t i = first; i < lr_reads.size(); ++i)
+                        packed += lr_reads[i].bases.capacity() + lr_reads[i].qualities.capacity();
+                    if (n_bp >= bloom_start) {
+                        size_t bytes = 1ULL << (bloom_width(hll_raw.estimate()) - 2);
+                        if (packed + lr_reads.capacity() * sizeof(wl::Read) > bytes) discard();
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+    int rc0 = is_paired ? stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>& c2) {
+        scan_chunk(c1, nullptr, [](){});
+        scan_chunk(c2, nullptr, [](){});
+    }) : scan_single();
     if (rc0 != 0) { stats.status = rc0; return stats; }
     if (n_reads_total == 0 || len_hist_tot == 0) return stats;
     std::vector<std::string> seq_res;
@@ -2646,30 +2745,32 @@ static DeNovoStats run_denovo_pipeline(
         double eps_df = lr_estimate_depth_free_error(seq_res, allow_rc_p0, n_probe_pairs);
         seq_res.clear();
         seq_res.shrink_to_fit();
-        if (n_probe_pairs >= 3 && ((med_len >= 250 && (eps_df > 0.001 || med_len >= 600)) || eps_df > 0.015)) {
-            std::vector<std::string> lr_reads, lr_quals;
-            lr_reads.reserve(static_cast<size_t>(n_reads_total));
-            lr_quals.reserve(static_cast<size_t>(n_reads_total));
+        if (n_probe_pairs >= 3 && ((med_len >= LR_MIN_LENGTH && (eps_df > 0.001 || med_len >= 600)) || eps_df > 0.015)) {
             int rc_lr = 0;
-            {
+            if (lr_reads.empty()) {
+                lr_reads.reserve(static_cast<size_t>(n_reads_total));
                 std::vector<std::string> c1, q1;
-                c1.reserve(kChunkReads);
-                q1.reserve(kChunkReads);
+                // Fold a block into packed reads before loading the next. Keep
+                // the parser's scratch space proportional to one short-read
+                // block, even when the median molecule is several kb long.
+                const size_t block = std::max<size_t>(1, kChunkReads * 150 / std::max<size_t>(150, med_len));
+                c1.reserve(block);
+                q1.reserve(block);
                 for (size_t fi = 0; fi < r1_files.size(); ++fi) {
                     StreamingSeqReader sr1;
                     if (!sr1.open(r1_files[fi])) { rc_lr = -2; break; }
                     while (true) {
-                        size_t n1 = sr1.read_chunk(c1, kChunkReads, &q1);
+                        size_t n1 = sr1.read_chunk(c1, block, &q1);
                         if (n1 == 0) break;
-                        if (stranded_mode == 2) {
-                            for (size_t i = 0; i < n1; ++i) {
-                                c1[i] = revcomp_str(c1[i]);
-                                if (!q1[i].empty()) std::reverse(q1[i].begin(), q1[i].end());
-                            }
-                        }
+                        const size_t first = lr_reads.size();
+                        lr_reads.resize(first + n1);
+#pragma omp parallel for schedule(static)
                         for (size_t i = 0; i < n1; ++i) {
-                            lr_reads.push_back(std::move(c1[i]));
-                            lr_quals.push_back(std::move(q1[i]));
+                            if (stranded_mode == 2) {
+                                c1[i] = revcomp_str(c1[i]);
+                                std::reverse(q1[i].begin(), q1[i].end());
+                            }
+                            wl::prepare_read(lr_reads[first + i], c1[i], q1[i], !allow_rc_p0);
                         }
                     }
                 }
@@ -2677,7 +2778,7 @@ static DeNovoStats run_denovo_pipeline(
             if (rc_lr != 0) { stats.status = rc_lr; return stats; }
             int km_u = 12, nl_u = 0;
             int lr_sm = (stranded_mode == 2) ? 1 : stranded_mode;
-            auto lr_isos = run_denovo_longread_core(std::move(lr_reads), std::move(lr_quals), n_threads, lr_sm, km_u, nl_u);
+            auto lr_isos = run_denovo_longread_core(std::move(lr_reads), n_threads, lr_sm, km_u, nl_u);
             std::ofstream fout(out_fasta_path);
             if (!fout) { stats.status = -3; return stats; }
             for (const auto& x : lr_isos) {
@@ -2698,7 +2799,8 @@ static DeNovoStats run_denovo_pipeline(
         seq_res.shrink_to_fit();
     }
 
-    // Depth-invariant k derived from solid k-mer cardinality G_solid 
+    std::vector<wl::Read>().swap(lr_reads);
+    // Depth-invariant k derived from solid k-mer cardinality G_solid
     double g_ds = 2.0 * g_solid;
     int k_dim = static_cast<int>(std::ceil(std::log((g_ds * g_ds) / 0.001) / std::log(4.0)));
     int k = std::max(19, std::min(31, k_dim));
@@ -2731,12 +2833,8 @@ static DeNovoStats run_denovo_pipeline(
 #endif
 
     // Pass 1 : Data-Sized Canonical 2-Bit Counting Bloom Filter (64-slice OpenMP parallel, zero locks!)
-    bool use_bloom = (n_bp >= 5000000ULL);
-    size_t bloom_bits = 22;
-    if (use_bloom) {
-        double target_slots = std::max(static_cast<double>(1ULL << 25), 32.0 * d_raw);
-        while (bloom_bits < 34 && static_cast<double>(1ULL << bloom_bits) < target_slots) ++bloom_bits;
-    }
+    bool use_bloom = n_bp >= bloom_start;
+    size_t bloom_bits = use_bloom ? bloom_width(d_raw) : 22;
     const size_t bloom_mask = (1ULL << bloom_bits) - 1ULL;
     const size_t bloom_shift = bloom_bits - 6;  // top 6 bits -> 64 disjoint byte slices!
     std::vector<uint8_t> bloom;

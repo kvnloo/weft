@@ -5,6 +5,8 @@
 #pragma once
 #include "weft_lr_aligner.hpp"
 #include "weft_lr_consensus.hpp"
+#include "weft_lr_sync.hpp"
+#include <type_traits>
 #include <unordered_set>
 namespace wl {
 
@@ -28,69 +30,64 @@ struct Edge {
 };
 struct Iso {
     int locus;
-    int gid = 0;
     string seq;
-    int n_own = 0, n_abs = 0, njunc = 0;
+    int n_own = 0, n_abs = 0;
     int64_t vt = 0, vo = 0;
-    double depth = 0;
-    double priv = 0;
-    double err = 0;
-    int nobs = 0;
     bool sharp_5p = false, sharp_3p = false;
 };
 
 // colinear chain of seed hits between two reads with gap costs; returns covered bases on q and t
+struct ChainStep {
+    double score, upper;
+    int prev;
+};
+template<bool Ordered = false>
 static bool pair_chain(vector<pair<int, int>>& h, int k, int& nsup, int& cq, int& ct, int& nisl, int& nbase, int* qlo = nullptr,
-                       int* qhi = nullptr, int* tlo = nullptr, int* thi = nullptr) {
-    std::sort(h.begin(), h.end());
-    h.erase(std::unique(h.begin(), h.end()), h.end());
+                       int* qhi = nullptr, int* tlo = nullptr, int* thi = nullptr, vector<ChainStep>* scratch = nullptr) {
+    if constexpr (!Ordered) {
+        std::sort(h.begin(), h.end());
+        h.erase(std::unique(h.begin(), h.end()), h.end());
+    }
     int n = (int)h.size();
     if (n < 3) return false;
-    vector<double> f(n);
-    vector<int> p(n, -1);
+    vector<ChainStep> local;
+    auto& f = scratch ? *scratch : local;
+    f.resize(n);
     int b = 0;
     for (int i = 0; i < n; ++i) {
-        f[i] = k;
+        double best = k;
+        int prev = -1;
         for (int j = i - 1; j >= 0 && j >= i - 150; --j) {
+            // Earlier transitions have nonnegative cost and gain at most k.
+            if (f[j].upper + k <= best) break;
             int dq = h[i].first - h[j].first, dt = h[i].second - h[j].second;
             if (dq <= 0 || dt <= 0) continue;
-            double s = f[j] + std::min(k, std::min(dq, dt)) - gapcost(std::abs(dq - dt));
-            if (s > f[i]) {
-                f[i] = s;
-                p[i] = j;
-            }
+            double s = f[j].score + std::min(k, std::min(dq, dt)) - gapcost(std::abs(dq - dt));
+            if (s > best) { best = s; prev = j; }
         }
-        if (f[i] > f[b]) b = i;
+        if (!i || best > f[b].score) b = i;
+        f[i] = {best, b == i ? best : f[b].score, prev};
     }
-    vector<int> c;
-    for (int i = b; i >= 0; i = p[i]) c.push_back(i);
-    std::reverse(c.begin(), c.end());
-    nsup = (int)c.size();
-    cq = ct = k;
-    nisl = 1;
-    nbase = k;
+    nsup = nisl = 1;
+    cq = nbase = k;
+    int first = b;
+    // Span and support are integer sums. Accumulate them on traceback,
+    // without materializing or reversing a chain for every candidate.
+    for (int j = f[first].prev; j >= 0; j = f[first].prev) {
+        int dq = h[first].first - h[j].first, dt = h[first].second - h[j].second;
+        int g = std::abs(dq - dt), mn = std::min(dq, dt);
+        ++nsup;
+        if (g || mn > k) ++nisl;
+        nbase += std::min(k, mn);
+        cq += mn <= 250 && g <= 20 + mn / 5 ? mn : std::min(k, mn);
+        first = j;
+    }
+    ct = cq;
     if (qlo) {
-        *qlo = h[c[0]].first;
-        *qhi = h[c.back()].first + k;
-        *tlo = h[c[0]].second;
-        *thi = h[c.back()].second + k;
-    }
-    for (size_t x = 1; x < c.size(); ++x) {
-        int dq = h[c[x]].first - h[c[x - 1]].first, dt = h[c[x]].second - h[c[x - 1]].second;
-        int g = std::abs(dq - dt);
-        int mn = std::min(dq, dt);
-        if (g == 0 && mn <= k) nbase += mn;
-        else {
-            ++nisl;
-            nbase += std::min(k, mn);
-        }
-        if (mn <= 250 && g <= 20 + mn / 5) {
-            cq += mn;
-            ct += mn;
-        } else {
-            cq += std::min(k, mn);
-            ct += std::min(k, mn);
-        }
+        *qlo = h[first].first;
+        *qhi = h[b].first + k;
+        *tlo = h[first].second;
+        *thi = h[b].second + k;
     }
     return true;
 }
@@ -101,69 +98,158 @@ struct Locus {
 };
 
 struct Itv {
-    uint32_t r;
     int lo, hi;
     uint8_t p_end_l;  // partner starts near its own 5' end (valid right-arm chimera partner)
     uint8_t p_end_r;  // partner ends near its own 3' end (valid left-arm chimera partner)
+};
+// The chimera test uses only within-read counts, not the order of partners.
+// Keep outgoing overlaps grouped by query. Count and scatter their other
+// halves once, instead of sorting the entire two-sided overlap graph.
+// A split changes sample size, rank and eligibility but not the geometry
+// of an unchanged pair. Cache chain statistics, never the decision itself.
+// Endpoints, support and covered span are bounded by molecule length.
+template<class Pos>
+struct Overlaps {
+    struct Span {
+        uint32_t a, b;
+        static Span pack(int lo, int hi, uint8_t left, uint8_t right) {
+            return {((uint32_t)lo << 1) | left, ((uint32_t)hi << 1) | right};
+        }
+        Itv unpack() const { return {int(a >> 1), int(b >> 1), uint8_t(a & 1), uint8_t(b & 1)}; }
+    };
+    struct Link {
+        uint32_t j;
+        Pos qlo, qhi, tlo, thi, islands, bases, covered;
+        uint8_t flip, ends;
+        Itv here() const { return {int(qlo), int(qhi), uint8_t(ends & 1), uint8_t((ends >> 1) & 1)}; }
+        Span there() const { return Span::pack(tlo, thi, (ends >> 2) & 1, (ends >> 3) & 1); }
+    };
+    struct Arena {
+        vector<std::unique_ptr<Link[]>> pages;
+        Link* ptr = nullptr;
+        size_t room = 0;
+        Link* reserve(size_t n) {
+            if (room < n) {
+                // Allocation grain only; no limit on the total number of links.
+                room = std::max(n, (1UL << 20) / sizeof(Link));
+                pages.emplace_back(new Link[room]);
+                ptr = pages.back().get();
+            }
+            return ptr;
+        }
+        void advance(size_t n) { ptr += n; room -= n; }
+    };
+    struct Row {
+        Link* links = nullptr;
+        unsigned short count = 0, saved = 0, capacity = 0;
+        void save(vector<Link>& batch, unsigned n, Arena& arena) {
+            saved = (unsigned short)batch.size();
+            count = (unsigned short)n;
+            if (saved > capacity) {
+                links = arena.reserve(saved);
+                arena.advance(saved);
+                capacity = saved;
+            }
+            if (saved) std::copy(batch.begin(), batch.end(), links);
+        }
+    };
+    vector<Arena> pool;
+    vector<Row> rows;
+    vector<size_t> offset;
+    vector<Span> incoming;
+    Overlaps(size_t n, int nt) : pool(nt), rows(n) {}
+    // Map only identities that survived intact. The children have fresh
+    // source indices and must generate all their chains from scratch.
+    void reorder(const vector<Read>& R) {
+        vector<Row> dst(R.size());
+        vector<uint32_t> map(rows.size(), UINT32_MAX);
+        for (size_t i = 0; i < R.size(); ++i) {
+            size_t x = R[i].source;
+            if (x >= map.size()) continue;
+            dst[i] = rows[x];
+            map[x] = (uint32_t)i;
+        }
+        rows.swap(dst);
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < R.size(); ++i) {
+            Row& row = rows[i];
+            unsigned n = 0;
+            for (unsigned z = 0; z < row.saved; ++z) {
+                Link v = row.links[z];
+                v.j = map[v.j];
+                if (v.j != UINT32_MAX) row.links[n++] = v;
+            }
+            row.count = 0;
+            row.saved = (unsigned short)n;
+        }
+    }
+    void scatter() {
+        offset.assign(rows.size() + 1, 0);
+        for (auto& r : rows)
+            for (unsigned k = 0; k < r.count; ++k) ++offset[r.links[k].j + 1];
+        std::partial_sum(offset.begin(), offset.end(), offset.begin());
+        incoming.resize(offset.back());
+        for (auto& r : rows)
+            for (unsigned k = 0; k < r.count; ++k) {
+                const Link& e = r.links[k];
+                incoming[--offset[e.j + 1]] = e.there();
+            }
+        for (size_t i = 0; i < rows.size(); ++i) offset[i] = offset[i + 1];
+        offset.back() = incoming.size();
+    }
+    size_t degree(size_t i) const { return rows[i].count + offset[i + 1] - offset[i]; }
+    template<class Visit> void visit(size_t i, Visit fn) const {
+        const Row& r = rows[i];
+        for (unsigned k = 0; k < r.count; ++k) fn(r.links[k].here());
+        for (size_t j = offset[i]; j < offset[i + 1]; ++j) fn(incoming[j].unpack());
+    }
 };
 // a molecule is a chimera when many overlaps end and many begin at one point and (almost) none runs across it
 struct ChimSplit {
     uint32_t r;
     int l_end, r_beg;
 };
-static vector<ChimSplit> find_chimeras(const vector<Read>& R, vector<Itv>& iv, int margin) {
-    std::sort(iv.begin(), iv.end(), [](const Itv& a, const Itv& b) {
-        if (a.r != b.r) return a.r < b.r;
-        if (a.lo != b.lo) return a.lo < b.lo;
-        return a.hi < b.hi;
-    });
-    vector<ChimSplit> out;
-    // Empirically calibrate the non-chimeric interior spanning fraction s0 directly from the sample's own overlaps:
-    // at the midpoint L/2 of every read with >= 4 overlaps, measure the fraction of overlaps spanning [L/2 - margin, L/2 + margin].
-    vector<double> mid_span_fracs;
-    for (size_t x = 0; x < iv.size();) {
-        size_t y = x;
-        while (y < iv.size() && iv[y].r == iv[x].r) ++y;
-        const int n = (int)(y - x);
-        const int L = (int)R[iv[x].r].s.size();
+template<class Pos>
+static vector<ChimSplit> find_chimeras(const vector<Read>& R, const Overlaps<Pos>& ov, int margin) {
+    // Empirically calibrate the non-chimeric interior spanning fraction.
+    vector<double> mid_span_fracs(R.size(), -1);
+#pragma omp parallel for schedule(dynamic, 64)
+    for (size_t i = 0; i < R.size(); ++i) {
+        const int n = (int)ov.degree(i), L = (int)R[i].size();
         if (n >= 4 && L >= 240) {
             int mid = L / 2, nsp = 0;
-            for (size_t z = x; z < y; ++z)
-                if (iv[z].lo < mid - margin && iv[z].hi > mid + margin) ++nsp;
-            mid_span_fracs.push_back((double)nsp / (double)n);
+            ov.visit(i, [&](Itv x) { nsp += x.lo < mid - margin && x.hi > mid + margin; });
+            mid_span_fracs[i] = (double)nsp / (double)n;
         }
-        x = y;
     }
+    mid_span_fracs.erase(std::remove(mid_span_fracs.begin(), mid_span_fracs.end(), -1.0), mid_span_fracs.end());
     double s0 = 0.50;
     if (mid_span_fracs.size() >= 10) {
-        std::sort(mid_span_fracs.begin(), mid_span_fracs.end());
+        std::nth_element(mid_span_fracs.begin(), mid_span_fracs.begin() + mid_span_fracs.size() / 2,
+                         mid_span_fracs.end());
         s0 = std::max(0.25, std::min(0.80, mid_span_fracs[mid_span_fracs.size() / 2]));
     }
     const double c0 = 0.02, prior = std::log(10.0);
     const double a = std::log(s0 / c0), b = std::log((1.0 - s0) / (1.0 - c0));
-    for (size_t x = 0; x < iv.size();) {
-        size_t y = x;
-        while (y < iv.size() && iv[y].r == iv[x].r) ++y;
-        const int n = (int)(y - x);
-        if (n >= 6) {
-            vector<int> cand;
-            for (size_t z = x; z < y; ++z) cand.push_back(iv[z].hi);
-            std::sort(cand.begin(), cand.end());
-            cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
-            vector<int> lo, hi;
-            lo.reserve(n);
-            hi.reserve(n);
-            for (size_t z = x; z < y; ++z) {
-                lo.push_back(iv[z].lo);
-                hi.push_back(iv[z].hi);
-            }
+    vector<ChimSplit> split(R.size());
+#pragma omp parallel
+    {
+        vector<Itv> iv;
+        vector<int> lo, hi;
+#pragma omp for schedule(dynamic, 64)
+        for (size_t i = 0; i < R.size(); ++i) {
+            const int n = (int)ov.degree(i);
+            if (n < 6) continue;
+            iv.clear(); lo.clear(); hi.clear();
+            iv.reserve(n); lo.reserve(n); hi.reserve(n);
+            ov.visit(i, [&](Itv z) { iv.push_back(z); lo.push_back(z.lo); hi.push_back(z.hi); });
             std::sort(lo.begin(), lo.end());
             std::sort(hi.begin(), hi.end());
             double best = 1e18;
             int bp = -1;
-            const int L = (int)R[iv[x].r].s.size();
+            const int L = (int)R[i].size();
             int last = -1000;
-            for (int p0 : cand) {
+            for (int p0 : hi) {
                 if (p0 - last < 10) continue;
                 last = p0;
                 int p = p0 + margin / 2;
@@ -172,7 +258,9 @@ static vector<ChimSplit> find_chimeras(const vector<Read>& R, vector<Itv>& iv, i
                     nr = (int)(lo.end() - std::lower_bound(lo.begin(), lo.end(), p - margin));
                 int sp = n - nl - nr;
                 if (sp < 0) sp = 0;
-                if (std::min(nl, nr) < 3) continue;
+                // Each arm count is bounded above by its full flank count.
+                const int possible = std::min(nl, nr);
+                if (possible < 3 || sp >= possible || (sp >= 4 && sp * 10 >= possible)) continue;
                 // Require genuinely disjoint arm-spanning overlap support on BOTH sides of the breakpoint
                 // (prevents unrelated reads sharing a diverged internal repeat from splitting inside the repeat!).
                 const int l_reach = p / 2;
@@ -180,10 +268,10 @@ static vector<ChimSplit> find_chimeras(const vector<Read>& R, vector<Itv>& iv, i
                 const int min_l_span = std::min(150, std::max(80, p / 2));
                 const int min_r_span = std::min(150, std::max(80, (L - p) / 2));
                 int nl_arm = 0, nr_arm = 0;
-                for (size_t z = x; z < y; ++z) {
-                    const int zlo = iv[z].lo, zhi = iv[z].hi, zlen = zhi - zlo;
-                    if (zhi <= p + margin && zlo <= l_reach && zlen >= min_l_span && iv[z].p_end_r) ++nl_arm;
-                    if (zlo >= p - margin && zhi >= r_reach && zlen >= min_r_span && iv[z].p_end_l) ++nr_arm;
+                for (const Itv& z : iv) {
+                    const int zlo = z.lo, zhi = z.hi, zlen = zhi - zlo;
+                    if (zhi <= p + margin && zlo <= l_reach && zlen >= min_l_span && z.p_end_r) ++nl_arm;
+                    if (zlo >= p - margin && zhi >= r_reach && zlen >= min_r_span && z.p_end_l) ++nr_arm;
                 }
                 int m = std::min(nl_arm, nr_arm);
                 if (m < 3 || sp >= m || (sp >= 4 && sp * 10 >= m)) continue;
@@ -196,64 +284,26 @@ static vector<ChimSplit> find_chimeras(const vector<Read>& R, vector<Itv>& iv, i
             if (best < 0) {
                 // Trim unanchored junction / internal poly(A) linker cleanly between anchored left end and right start.
                 int max_l = 0, min_r = L;
-                for (size_t z = x; z < y; ++z) {
-                    if (iv[z].hi <= bp + margin && iv[z].hi > max_l) max_l = iv[z].hi;
-                    if (iv[z].lo >= bp - margin && iv[z].lo < min_r) min_r = iv[z].lo;
+                for (const Itv& z : iv) {
+                    if (z.hi <= bp + margin && z.hi > max_l) max_l = z.hi;
+                    if (z.lo >= bp - margin && z.lo < min_r) min_r = z.lo;
                 }
                 int l_end = (max_l >= 100 && max_l <= bp + margin) ? std::min(bp, max_l) : bp;
                 int r_beg = (min_r <= L - 100 && min_r >= bp - margin) ? std::max(bp, min_r) : bp;
                 if (l_end > r_beg) { int mid_b = (l_end + r_beg) / 2; l_end = mid_b; r_beg = mid_b; }
-                out.push_back({iv[x].r, l_end, r_beg});
+                split[i] = {(uint32_t)i, l_end, r_beg};
             }
         }
-        x = y;
     }
-    return out;
+    split.erase(std::remove_if(split.begin(), split.end(), [](const ChimSplit& z) { return !z.l_end; }), split.end());
+    return split;
 }
+template<class Slot, class Pos>
 static vector<Locus> cluster_reads(const vector<Read>& R, const Cfg& cf, int k, int w,
+                                   const SeedTable<Slot, Pos>& index, Overlaps<Pos>& ov,
                                    vector<ChimSplit>* chim = nullptr) {
     const size_t N = R.size();
     Timer tm;
-    struct Ent {
-        uint64_t h;
-        uint32_t rid;
-        uint32_t pr;
-    };
-    vector<vector<Seed>> sd(N);
-#pragma omp parallel for schedule(dynamic, 256)
-    for (size_t i = 0; i < N; ++i) { get_seeds(R[i].s, k, w, sd[i]); }
-    vector<size_t> off(N + 1, 0);
-    for (size_t i = 0; i < N; ++i) off[i + 1] = off[i] + sd[i].size();
-    vector<Ent> E(off[N]);
-#pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < N; ++i) {
-        size_t o = off[i];
-        for (auto& s : sd[i]) E[o++] = {s.h, (uint32_t)i, (s.pos << 1) | s.rev};
-    }
-    // bucketed parallel sort on top bits
-    const int BB = 12;
-    vector<size_t> cnt((1 << BB) + 1, 0);
-    for (auto& e : E) ++cnt[(e.h >> (64 - BB)) + 1];
-    for (int b = 0; b < (1 << BB); ++b) cnt[b + 1] += cnt[b];
-    vector<Ent> F(E.size());
-    {
-        auto c = cnt;
-        for (auto& e : E) F[c[e.h >> (64 - BB)]++] = e;
-    }
-    vector<Ent>().swap(E);
-#pragma omp parallel for schedule(dynamic, 8)
-    for (int b = 0; b < (1 << BB); ++b)
-        std::sort(F.begin() + cnt[b], F.begin() + cnt[b + 1], [](const Ent& a, const Ent& c) {
-            if (a.h != c.h) return a.h < c.h;
-            if (a.rid != c.rid) return a.rid < c.rid;
-            return a.pr < c.pr;
-        });
-    if (cf.verbose) fprintf(stderr, "[layout] seeds k=%d w=%d n=%zu %.1fs\n", k, w, F.size(), tm.s());
-    // directory
-    const int DB = std::min(26, std::max(12, (int)std::ceil(std::log2((double)F.size() + 2))));
-    vector<uint64_t> dir((1ULL << DB) + 1, 0);
-    for (auto& e : F) ++dir[(e.h >> (64 - DB)) + 1];
-    for (size_t b = 0; b < (1ULL << DB); ++b) dir[b + 1] += dir[b];
     const int HUB = 64, TOP = chim ? 24 : 10;
     const int cmin = 3;  // candidate pre-filter only; the decision is the expected number of chance chains below
     vector<std::array<float, 4>> comp(N);
@@ -261,21 +311,11 @@ static vector<Locus> cluster_reads(const vector<Read>& R, const Cfg& cf, int k, 
 #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < N; ++i) {
         std::array<float, 4> c{0, 0, 0, 0};
-        int same_lag[7] = {0, 0, 0, 0, 0, 0, 0}, tot_lag[7] = {0, 0, 0, 0, 0, 0, 0};
-        const string& rs_i = R[i].s;
-        const int Lr = (int)rs_i.size();
-        for (int idx_p = 0; idx_p < Lr; ++idx_p) {
-            int b = b2i(rs_i[idx_p]);
-            if (b >= 0) {
-                c[b] += 1;
-                for (int lag = 1; lag <= 6 && idx_p >= lag; ++lag) {
-                    int bp = b2i(rs_i[idx_p - lag]);
-                    if (bp >= 0) {
-                        ++tot_lag[lag];
-                        if (b == bp) ++same_lag[lag];
-                    }
-                }
-            }
+        const string seq = R[i].seq();
+        const int len = (int)seq.size();
+        for (char a : seq) {
+            int b = b2i(a);
+            if (b >= 0) ++c[b];
         }
         float t = c[0] + c[1] + c[2] + c[3];
         for (int b = 0; b < 4; ++b) c[b] /= std::max(1.f, t);
@@ -283,7 +323,18 @@ static vector<Locus> cluster_reads(const vector<Read>& R, const Cfg& cf, int k, 
         // Period 1..6 autocorrelation: homopolymer and short-tandem-repeat reads have elevated chance-match rates.
         float p_same = 0.25f;
         for (int lag = 1; lag <= 6; ++lag) {
-            if (tot_lag[lag] > 0) p_same = std::max(p_same, (float)same_lag[lag] / (float)tot_lag[lag]);
+            int same = 0, total = len - lag;
+            if (!R[i].plain) {
+                for (int p = lag; p < len; ++p) same += seq[p] == seq[p-lag];
+            } else {
+                total = 0;
+                for (int p = lag; p < len; ++p) {
+                    if (seq[p] == 'N' || seq[p-lag] == 'N') continue;
+                    ++total;
+                    same += seq[p] == seq[p-lag];
+                }
+            }
+            if (total > 0) p_same = std::max(p_same, (float)same / (float)total);
         }
         hrun_p[i] = p_same;
     }
@@ -297,101 +348,117 @@ static vector<Locus> cluster_reads(const vector<Read>& R, const Cfg& cf, int k, 
         }
         double p_run = std::min(0.95, std::sqrt((double)hrun_p[i] * (double)hrun_p[j]));
         double peff = std::max(std::max(p, q), p_run);
-        return lpair + m * std::log(std::max(1.0, (double)sd[i].size() * sd[j].size() * w)) - 2 * std::lgamma(m + 1.0) +
+        return lpair + m * std::log(std::max(1.0, (double)index.rows[i].count * index.rows[j].count * w)) - 2 * std::lgamma(m + 1.0) +
                    B * std::log(std::min(0.99, peff)) <
                0;
     };
     vector<vector<Edge>> TE(cf.threads);
-    vector<vector<Itv>> TI(cf.threads);
-    std::atomic<size_t> nolink{0};
+    using Link = typename Overlaps<Pos>::Link;
+    const double survival = std::pow(1 - cf.eps, 2.0 * k);
+    const double island = std::pow(0.9, 0.5 * k);
 #pragma omp parallel num_threads(cf.threads)
     {
         int tid = omp_get_thread_num();
-        vector<uint32_t> cs(N, 0), co(N, 0);
+        // At most one vote per occurrence and partner. The two counts
+        // each fit in a read coordinate; incrementing one cannot affect
+        // the other, even when the word appears in both orientations.
+        using Counts = std::conditional_t<sizeof(Pos) == 2, uint32_t, uint64_t>;
+        constexpr unsigned bits = std::numeric_limits<Pos>::digits;
+        vector<Counts> votes(N, 0);
+        typename SeedTable<Slot, Pos>::Ordered ordered;
+        vector<ChainStep> chain;
         vector<uint32_t> touched;
         auto& out = TE[tid];
+        auto& arena = ov.pool[tid];
+        vector<Link> batch;
+        vector<uint64_t> cd;
+        vector<pair<int, int>> h;
 #pragma omp for schedule(dynamic, 64)
         for (size_t i = 0; i < N; ++i) {
-            touched.clear();
-            uint64_t last = ~0ULL;
-            auto range = [&](uint64_t h) -> pair<const Ent*, const Ent*> {
-                size_t b = h >> (64 - DB);
-                const Ent* a = F.data() + dir[b];
-                const Ent* e = F.data() + dir[b + 1];
-                a = std::lower_bound(a, e, h, [](const Ent& x, uint64_t v) { return x.h < v; });
-                const Ent* z = std::upper_bound(a, e, h, [](uint64_t v, const Ent& x) { return v < x.h; });
-                return {a, z};
-            };
+            size_t n_touched = 0;
             // In the main clustering pass (!chim), R is sorted longest first, so any j with
-            // R[j].s.size() * 3 > R[i].s.size() * 5 cannot satisfy ct >= 0.60 * Lj (since ct <= Li).
+            // R[j].size() * 3 > R[i].size() * 5 cannot satisfy ct >= 0.60 * Lj (since ct <= Li).
             // Skip length-ineligible partners before counting toward HUB so deep longer isoforms never starve shorter ones.
             uint32_t rmin = 0;
             if (!chim) {
                 size_t lo_b = 0, hi_b = i;
-                const size_t lim5 = R[i].s.size() * 5;
+                const size_t lim5 = R[i].size() * 5;
                 while (lo_b < hi_b) {
                     size_t mid = lo_b + (hi_b - lo_b) / 2;
-                    if (R[mid].s.size() * 3 > lim5) lo_b = mid + 1;
+                    if (R[mid].size() * 3 > lim5) lo_b = mid + 1;
                     else hi_b = mid;
                 }
                 rmin = static_cast<uint32_t>(lo_b);
             }
-            vector<pair<const Ent*, const Ent*>> rg(sd[i].size());
-            for (size_t x = 0; x < sd[i].size(); ++x) {
-                auto& s = sd[i][x];
-                auto r = range(s.h);
-                rg[x] = r;
-                (void)last;
+            const auto& ri = index.rows[i];
+            // One scratch word after the largest possible list lets a
+            // duplicate write the next free slot without committing it.
+            size_t space = std::min(i, (size_t)ri.shared * HUB) + 1;
+            if (space > touched.size()) touched.resize(space);
+            for (size_t x = ri.start; x < ri.start + ri.shared; ++x) {
+                Slot key = index.hits.key[x];
+                const auto lo = index.post.begin() + (key >> 1);
+                const auto end = index.post.begin() + index.limit(key >> 1);
+                auto it = rmin ? std::lower_bound(lo, end, (Slot)rmin << 1) : lo;
                 int c = 0;
-                uint32_t pj = ~0u;
-                const Ent* e0 = (!chim && rmin > 0)
-                    ? std::lower_bound(r.first, r.second, rmin, [](const Ent& a, uint32_t v) { return a.rid < v; })
-                    : r.first;
-                for (const Ent* e = e0; e < r.second && c < HUB; ++e) {
-                    if (e->rid >= i) break;
-                    if (e->rid == pj) continue;
-                    pj = e->rid;
+                Slot prev = SeedTable<Slot, Pos>::absent;
+                for (; it != end && c < HUB; ++it) {
+                    Slot j = *it >> 1;
+                    if (j >= i) break;
+                    if (j == prev) continue;
+                    prev = j;
                     ++c;
-                    if (cf.stranded && ((e->pr & 1) != s.rev)) continue;
-                    if (!cs[e->rid] && !co[e->rid]) touched.push_back(e->rid);
-                    if ((e->pr & 1) == s.rev) ++cs[e->rid];
-                    else ++co[e->rid];
+                    bool rev = (*it ^ key) & 1;
+                    if (cf.stranded && rev) continue;
+                    Counts count = votes[j];
+                    touched[n_touched] = (uint32_t)j;
+                    n_touched += count == 0;
+                    votes[j] = count + (Counts(1) << (rev * bits));
                 }
             }
-            vector<std::tuple<uint32_t, uint32_t, uint8_t>> cd;
-            for (uint32_t j : touched) {
-                uint32_t a = cs[j], b = cf.stranded ? 0u : co[j];
+            cd.clear();
+            for (size_t z = 0; z < n_touched; ++z) {
+                uint32_t j = touched[z];
+                uint32_t a = (Pos)votes[j], b = (Pos)(votes[j] >> bits);
                 uint32_t m = std::max(a, b);
                 if ((int)m >= cmin) {
                     uint8_t fl = (uint8_t)(b > a);
                     // In unstranded mode, never link reads whose detected poly(A)/poly(T) tail orientations disagree!
                     bool tail_ok = cf.stranded || R[i].tail == 0 || R[j].tail == 0 ||
                                    ((fl ? -R[i].tail : R[i].tail) == R[j].tail);
-                    if (tail_ok) cd.push_back({m, j, fl});
+                    // Read lengths are int-bounded: use the high 31 bits
+                    // for descending votes, followed by rank and strand.
+                    if (tail_ok) cd.push_back((uint64_t(INT32_MAX - m) << 33) | (uint64_t(j) << 1) | fl);
                 }
-                cs[j] = co[j] = 0;
+                votes[j] = 0;
             }
             if (cd.empty()) {
-                ++nolink;
+                if (chim) ov.rows[i].count = ov.rows[i].saved = 0;
                 continue;
             }
-            auto cmp = [](const auto& a, const auto& b) {
-                if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) > std::get<0>(b);
-                return std::get<1>(a) < std::get<1>(b);
-            };
             if ((int)cd.size() > TOP) {
-                std::nth_element(cd.begin(), cd.begin() + TOP, cd.end(), cmp);
-                std::sort(cd.begin(), cd.begin() + TOP, cmp);
-                if (!chim) {
+                std::nth_element(cd.begin(), cd.begin() + TOP, cd.end());
+                std::sort(cd.begin(), cd.begin() + TOP);
+                if (chim) cd.resize(TOP);
+            } else {
+                std::sort(cd.begin(), cd.end());
+            }
+            int linked = 0;
+            bool saw_divergent_fork = false;
+            const int Li = (int)R[i].size();
+            const auto& row = ov.rows[i];
+            batch.clear();
+            unsigned passed = 0;
+            for (size_t ci = 0; ci < cd.size(); ++ci) {
+                if ((int)ci == TOP) {
+                    if (linked || !saw_divergent_fork) break;
                     // Keep up to TOP additional nearest-length candidates after the top-vote TOP:
                     // only inspected if all top-vote candidates fail the 60% mutual-overlap check (e.g. a deep
                     // alternative-first-exon isoform whose shared tail votes go to a longer parent).
-                    const int Li_cur = (int)R[i].s.size();
-                    auto cmp_len = [&](const auto& a, const auto& b) {
-                        int da = std::abs((int)R[std::get<1>(a)].s.size() - Li_cur);
-                        int db = std::abs((int)R[std::get<1>(b)].s.size() - Li_cur);
-                        if (da != db) return da < db;
-                        return cmp(a, b);
+                    // All earlier reads are at least as long as this one.
+                    auto cmp_len = [&](uint64_t a, uint64_t b) {
+                        size_t da = R[(uint32_t)(a >> 1)].size(), db = R[(uint32_t)(b >> 1)].size();
+                        return da != db ? da < db : a < b;
                     };
                     const int extra = std::min<int>((int)cd.size() - TOP, TOP);
                     if ((int)cd.size() > TOP + extra) {
@@ -399,54 +466,46 @@ static vector<Locus> cluster_reads(const vector<Read>& R, const Cfg& cf, int k, 
                         cd.resize(TOP + extra);
                     }
                     std::sort(cd.begin() + TOP, cd.end(), cmp_len);
-                } else {
-                    cd.resize(TOP);
                 }
-            } else {
-                std::sort(cd.begin(), cd.end(), cmp);
-            }
-            int linked = 0;
-            bool saw_divergent_fork = false;
-            const int Li = (int)R[i].s.size();
-            vector<pair<int, int>> h;
-            for (size_t ci = 0; ci < cd.size(); ++ci) {
-                if ((int)ci == TOP && !chim && (linked > 0 || !saw_divergent_fork)) break;
-                auto& c = cd[ci];
-                uint32_t j = std::get<1>(c);
-                uint8_t fl = std::get<2>(c);
-                h.clear();
-                const int Lj = (int)R[j].s.size();
-                (void)Lj;
-                for (size_t x = 0; x < sd[i].size(); ++x) {
-                    auto& s = sd[i][x];
-                    int u = 0;
-                    for (const Ent *e =
-                             std::lower_bound(rg[x].first, rg[x].second, j, [](const Ent& a, uint32_t v) { return a.rid < v; });
-                         e < rg[x].second && e->rid == j && u < 8; ++e, ++u) {
-                        bool op = (e->pr & 1) != s.rev;
-                        if (op != (bool)fl) continue;
-                        int tp = (int)(e->pr >> 1);
-                        int qp = fl ? (Li - (int)s.pos - k) : (int)s.pos;
-                        h.push_back({qp, tp});
+                uint32_t j = (uint32_t)(cd[ci] >> 1);
+                uint8_t fl = cd[ci] & 1;
+                const int Lj = (int)R[j].size();
+                Link z{};
+                unsigned r = 0;
+                while (r < row.saved && (row.links[r].j != j || row.links[r].flip != fl)) ++r;
+                if (r < row.saved) z = row.links[r];
+                else {
+                    z.j = j;
+                    z.flip = fl;
+                    index.anchors(i, j, fl, Li, ordered);
+                    ordered.take(h);
+                    int ns = 0, cq = 0, ct = 0, mi = 0, mb = 0;
+                    int qlo = 0, qhi = 0, tlo = 0, thi = 0;
+                    if (pair_chain<true>(h, k, ns, cq, ct, mi, mb, &qlo, &qhi, &tlo, &thi, &chain) &&
+                        ns >= cmin && !(ns < cq / (double)w * survival * island)) {
+                        const int term_tol = std::max(120, 2 * (int)(20 + 200 * cf.eps));
+                        bool i_starts = qlo <= term_tol, i_ends = Li - qhi <= term_tol;
+                        bool j_starts = tlo <= term_tol, j_ends = Lj - thi <= term_tol;
+                        z.qlo = fl ? Li - qhi : qlo;
+                        z.qhi = fl ? Li - qlo : qhi;
+                        z.tlo = tlo;
+                        z.thi = thi;
+                        z.ends = (fl ? j_ends : j_starts) | ((fl ? j_starts : j_ends) << 1) |
+                                 (i_starts << 2) | (i_ends << 3);
+                        z.islands = mi;
+                        z.bases = mb;
+                        z.covered = cq;  // pair_chain adds the same lengths on both sides
                     }
                 }
-                int ns = 0, cq = 0, ct = 0, mi = 0, mb = 0;
-                int qlo = 0, qhi = 0, tlo = 0, thi = 0;
-                if (!pair_chain(h, k, ns, cq, ct, mi, mb, &qlo, &qhi, &tlo, &thi)) continue;
-                if (ns < cmin || !pair_ok(i, j, mi, mb)) continue;
-                if (ns < cq / (double)w * std::pow(1 - cf.eps, 2.0 * k) * std::pow(0.9, 0.5 * k)) continue;
+                bool valid = z.islands && pair_ok(i, j, z.islands, z.bases);
                 if (chim) {
-                    // Record whether the partner molecule actually starts/ends near its own ends (true chimera arm vs splice fork).
-                    const int term_tol = std::max(120, 2 * (int)(20 + 200 * cf.eps));
-                    uint8_t i_starts = (qlo <= term_tol) ? 1 : 0;
-                    uint8_t i_ends   = (Li - qhi <= term_tol) ? 1 : 0;
-                    uint8_t j_starts = (tlo <= term_tol) ? 1 : 0;
-                    uint8_t j_ends   = (Lj - thi <= term_tol) ? 1 : 0;
-                    TI[tid].push_back({j, tlo, thi, i_starts, i_ends});
-                    if (fl) TI[tid].push_back({(uint32_t)i, Li - qhi, Li - qlo, j_ends, j_starts});
-                    else    TI[tid].push_back({(uint32_t)i, qlo, qhi, j_starts, j_ends});
+                    batch.push_back(z);
+                    if (valid) std::swap(batch[passed++], batch.back());
+                    continue;
                 }
-                if (linked >= 3) continue;
+                if (!valid) continue;
+                int qlo = fl ? Li - z.qhi : z.qlo, qhi = fl ? Li - z.qlo : z.qhi;
+                int tlo = z.tlo, thi = z.thi, mb = z.bases, cq = z.covered, ct = z.covered;
                 // Anti-chimera bridging theorem: for any two-gene chimera C = A + B, min(ov(A,C), ov(B,C)) <= 0.5*|C|.
                 // Requiring mutual overlap >= 60% of both reads (ct >= 0.60*Lj, cq >= 0.60*Li) blocks any single unsplit
                 // two-molecule chimera from bridging two genes while chaining truncated reads via intermediate neighbors.
@@ -464,17 +523,17 @@ static vector<Locus> cluster_reads(const vector<Read>& R, const Cfg& cf, int k, 
                 if ((left_fork || right_fork) && cq < 250) continue;
                 out.push_back({(uint32_t)i, j, fl});
                 ++linked;
-                if (linked >= 3 && !chim) break;
+                if (linked >= 3) break;
             }
-            if (!linked) ++nolink;
+            if (chim) ov.rows[i].save(batch, passed, arena);
         }
     }
     if (chim) {
-        vector<Itv> iv;
-        for (auto& v : TI) iv.insert(iv.end(), v.begin(), v.end());
-        *chim = find_chimeras(R, iv, (int)(20 + 200 * cf.eps));
+        ov.scatter();
+        *chim = find_chimeras(R, ov, (int)(20 + 200 * cf.eps));
         if (cf.verbose)
-            fprintf(stderr, "[layout] overlaps=%zu chimeric molecules=%zu %.1fs\n", iv.size() / 2, chim->size(), tm.s());
+            fprintf(stderr, "[layout] overlaps=%zu chimeric molecules=%zu %.1fs\n", ov.incoming.size(), chim->size(), tm.s());
+        vector<typename Overlaps<Pos>::Span>().swap(ov.incoming);
         return {};
     }
     vector<Edge> ed;
@@ -518,18 +577,23 @@ static vector<Locus> cluster_reads(const vector<Read>& R, const Cfg& cf, int k, 
         uf[rb] = a.second ^ b.second ^ e.flip;
         sz[ra] += sz[rb];
     }
-    std::map<uint32_t, Locus> lm;
-    for (uint32_t i = 0; i < N; ++i) {
-        auto r = find(i);
-        auto& l = lm[r.first];
-        l.rid.push_back(i);
-        l.flip.push_back(r.second);
-    }
+    // Roots are the minimum read indices. Encountering them in ascending
+    // order preserves ties while avoiding a tree allocation per singleton.
     vector<Locus> L;
+    vector<size_t> component(N);
     size_t single = 0;
-    for (auto& x : lm) {
-        if (x.second.rid.size() >= 2) L.push_back(std::move(x.second));
-        else ++single;
+    for (uint32_t i = 0; i < N; ++i) {
+        auto [root, flip] = find(i);
+        if (sz[root] == 1) { ++single; continue; }
+        if (i == root) {
+            component[root] = L.size();
+            L.emplace_back();
+            L.back().rid.reserve(sz[root]);
+            L.back().flip.reserve(sz[root]);
+        }
+        auto& l = L[component[root]];
+        l.rid.push_back(i);
+        l.flip.push_back(flip);
     }
     std::stable_sort(L.begin(), L.end(), [](const Locus& a, const Locus& b) { return a.rid.size() > b.rid.size(); });
     if (cf.verbose)
@@ -661,7 +725,6 @@ struct Pile {
 
 struct LState {
     string S;
-    vector<float> E;
     vector<RP> P;
     int64_t vt = 0, vo = 0;
     int li = 0;
@@ -696,26 +759,23 @@ struct Run {
     int a, b, n;
     double N;
 };
-static void delete_runs(LState& L, const vector<pair<int, int>>& del, int Dj) {
+static void delete_runs(LState& L, const vector<pair<int, int>>& del, int Dj, vector<int>* kept) {
     if (del.empty()) return;
     const int SL = (int)L.S.size();
-    const bool hasE = (int)L.E.size() == SL;
     vector<char> kill(SL + 1, 0);
     for (auto& d : del)
         for (int p = d.first; p < d.second; ++p) kill[p] = 1;
     vector<int> mp(SL + 1);
     string S;
     S.reserve(SL);
-    vector<float> E;
-    E.reserve(SL);
+    if (kept) kept->reserve(SL);
     for (int p = 0; p < SL; ++p) {
         mp[p] = (int)S.size();
         if (!kill[p]) {
             S.push_back(L.S[p]);
-            if (hasE) E.push_back(L.E[p]);
+            if (kept) kept->push_back(p);
         }
     }
-    L.E.swap(E);
     mp[SL] = (int)S.size();
     vector<RP> P2;
     for (auto& p : L.P) {
@@ -862,7 +922,7 @@ static inline bool credible(const Growth& r, int n, double N, double t) { return
 struct PruneStat {
     size_t blocks = 0, skips = 0, ends = 0;
 };
-static PruneStat prune(LState& L, const Cfg&, int D, const Calib& cal) {
+static PruneStat prune(LState& L, const Cfg&, int D, const Calib& cal, vector<int>* kept = nullptr) {
     const Growth &ri = cal.blk, &rs = cal.skp, &re = cal.end;
     PruneStat ps;
     const int tol = std::max(2, D / 3);
@@ -925,7 +985,7 @@ static PruneStat prune(LState& L, const Cfg&, int D, const Calib& cal) {
             del.push_back({r.a, r.b});
             ++ps.ends;
         }
-    delete_runs(L, del, D);
+    delete_runs(L, del, D, kept);
     return ps;
 }
 
@@ -945,8 +1005,21 @@ struct Builder {
     vector<char> placed;
     PG pg;
     Ctx cx;
+    // A read, its orientation, D and th are immutable within a Builder.
+    // Cache both failed and successful alignments, keyed by the template revision.
+    // Parallel batches visit distinct reads. Reindexing never invalidates pointers
+    // to placements already accepted in a progressive batch.
+    vector<Aln> alignment;
+    vector<size_t> aligned_at;
+    size_t revision = 0;
+    const Aln& align(int i, Ctx& scratch) {
+        if (aligned_at[i] != revision) {
+            align_read(rs[i], pg, D, th, scratch, alignment[i]);
+            aligned_at[i] = revision;
+        }
+        return alignment[i];
+    }
     double th;
-    bool par = false;
     Builder(const vector<Read>& R_, const Locus& L_, int li_, const Cfg& cf_, double eps_, int D_, const Calib& c, LState& O_,
             std::array<double, 8>& st_)
         : R(R_), L(L_), li(li_), cf(cf_), eps(eps_), D(D_), DE(D_ + D_ / 2), cal(c), O(O_), st(st_) {
@@ -954,25 +1027,49 @@ struct Builder {
         rs.resize(n);
         qs.resize(n);
         for (int i = 0; i < n; ++i) {
-            rs[i] = L.flip[i] ? revcomp(R[L.rid[i]].s) : R[L.rid[i]].s;
-            qs[i] = R[L.rid[i]].q;
+            rs[i] = R[L.rid[i]].seq();
+            if (L.flip[i]) rs[i] = revcomp(rs[i]);
+            qs[i] = R[L.rid[i]].qual();
             if (L.flip[i]) std::reverse(qs[i].begin(), qs[i].end());
         }
         th = 0.25 +
              eps;  // half-way between two reads of one sequence (2 eps) and unrelated sequence under banded alignment (one half)
         placed.assign(n, 0);
+        alignment.resize(n);
+        aligned_at.resize(n);
         ord.resize(n);
         std::iota(ord.begin(), ord.end(), 0);
         // centrality order: reads whose k-mers recur most in the locus first
-        std::unordered_map<uint64_t, int> kc;
-        vector<vector<Seed>> sd(n);
+        // Each 13-mer takes 26 bits, leaving six for its saturated count.
+        // Linear probing compares the full word, not just a hash. Convert
+        // occurrences to table positions, preserving the order of log sums.
+        constexpr int K = 13, W = 3, cap = 50, shift = 32 - 2 * K;
+        constexpr unsigned mask = (1u << shift) - 1;
+        static_assert(cap <= mask);
+        static const auto logs = []() {
+            std::array<double, cap + 1> a{};
+            for (int j = 1; j <= cap; ++j) a[j] = std::log((double)j);
+            return a;
+        }();
+        vector<size_t> off(n + 1);
+        vector<uint32_t> ids;
         for (int i = 0; i < n; ++i) {
-            get_seeds(rs[i], 13, 3, sd[i]);
-            for (auto& x : sd[i]) ++kc[x.h];
+            syncmers(rs[i], K, W, [&](uint64_t word, uint32_t, uint8_t) { ids.push_back((uint32_t)word); });
+            off[i+1] = ids.size();
+        }
+        // At most 4^K different keys; at most half the slots occupied.
+        size_t slots = std::bit_ceil(2 * std::min(ids.size(), size_t(1) << (2 * K)));
+        vector<uint32_t> kc(slots, 0);
+        for (uint32_t& id : ids) {
+            size_t x = (id * 0x9e3779b9u) & (slots - 1);
+            while (kc[x] && (kc[x] >> shift) != id) x = (x + 1) & (slots - 1);
+            if (!kc[x]) kc[x] = (id << shift) | 1u;
+            else if ((kc[x] & mask) < cap) ++kc[x];
+            id = (uint32_t)x;
         }
         vector<double> cen(n, 0);
         for (int i = 0; i < n; ++i)
-            for (auto& x : sd[i]) cen[i] += std::log((double)std::min(kc[x.h], 50));
+            for (size_t t = off[i]; t < off[i+1]; ++t) cen[i] += logs[kc[ids[t]] & mask];
         std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return cen[a] > cen[b]; });
     }
     int kfor(double sl) const {
@@ -980,6 +1077,7 @@ struct Builder {
         return std::max(9, std::min(15, k));
     }
     void reindex() {
+        ++revision;
         pg.k = kfor((double)pg.S.size());
         pg.index();
     }
@@ -1004,44 +1102,37 @@ struct Builder {
             if (o.op == OM) al += o.len;
         return al * 5 >= (int)sh.size() * 3;
     }
-    // align read i; returns false if it does not belong; novel segments are appended to `nov`
     template <class F>
     void batch(int lo, int hi, F&& f) {
-        if (!par || hi - lo < 8) {
-            for (int x = lo; x < hi; ++x) f(x, cx);
-            return;
-        }
-#pragma omp parallel
-        {
-            Ctx c;
-#pragma omp for schedule(dynamic, 4)
-            for (int x = lo; x < hi; ++x) f(x, c);
-        }
+        stripes(hi - lo, [&](int lane, int step) {
+            Ctx local;
+            Ctx& scratch = lane ? local : cx;
+            for (int64_t x = lo + lane; x < hi; x += step) f((int)x, scratch);
+        });
     }
-    bool place(int i, Aln& a, vector<Nov>* nov) { return place(i, a, nov, cx); }
-    bool place(int i, Aln& a, vector<Nov>* nov, Ctx& cx) {
+    // Align read i; append novel segments only for a successful placement.
+    const Aln* place(int i, vector<Nov>& nov, Ctx& scratch) {
         const string& q = rs[i];
-        align_read(q, pg, D, th, cx, a);
+        const Aln& a = align(i, scratch);
         placed[i] = 0;
-        if (!a.ok) return false;
+        if (!a.ok) return nullptr;
         int al = 0;
         for (auto& o : a.c)
             if (o.op == OM) al += o.len;
-        if (al * 2 < (int)q.size() && al < 200) return false;
+        if (al * 2 < (int)q.size() && al < 200) return nullptr;
         placed[i] = 1;
-        if (!nov) return true;
-        if (a.q0 >= DE) nov->push_back({a.t0, -1, q.substr(0, (size_t)a.q0), 1});
+        if (a.q0 >= DE) nov.push_back({a.t0, -1, q.substr(0, (size_t)a.q0), 1});
         int qi = a.q0, ti = a.t0;
         for (auto& o : a.c) {
-            if (o.op == OV) nov->push_back({ti, 0, q.substr((size_t)qi, (size_t)o.len), 1});
+            if (o.op == OV) nov.push_back({ti, 0, q.substr((size_t)qi, (size_t)o.len), 1});
             if (o.op == OM) {
                 qi += o.len;
                 ti += o.len;
             } else if (o.op == OI || o.op == OV) qi += o.len;
             else ti += o.len;
         }
-        if ((int)q.size() - a.q1 >= DE) nov->push_back({a.t1, 1, q.substr((size_t)a.q1), 1});
-        return true;
+        if ((int)q.size() - a.q1 >= DE) nov.push_back({a.t1, 1, q.substr((size_t)a.q1), 1});
+        return &a;
     }
     void add_cov(const Aln& a, vector<int>& df) const {
         int ti = a.t0, sg = ti;
@@ -1087,15 +1178,14 @@ struct Builder {
         pl.init((int)pg.S.size());
         vector<int> used(pg.S.size() + 1, 0);
         const int cap = cf.mlcap;
-        vector<Aln> al(upto);
         batch(0, upto, [&](int x, Ctx& c) {
             int i = ord[x];
-            if (placed[i] || !x) align_read(rs[i], pg, D, th, c, al[x]);
+            if (placed[i] || !x) align(i, c);
         });
         for (int x = 0; x < upto; ++x) {
             int i = ord[x];
-            Aln& a = al[x];
-            if (!a.ok) continue;
+            const Aln& a = alignment[i];
+            if ((!placed[i] && x) || !a.ok) continue;
             int ti = a.t0;
             double u = 0, l = 0;
             for (auto& o : a.c) {
@@ -1118,26 +1208,28 @@ struct Builder {
             pl.add(rs[i], a);
         }
         vector<int> mp;
-        pg.S = pl.call(pg.S, cal.es, cal.ei, cal.ed, &mp);
+        string next = pl.call(pg.S, cal.es, cal.ei, cal.ed, &mp);
         if (pend)
             for (auto& z : *pend) z.t = mp[z.t];
-        reindex();
+        if (next != pg.S) {
+            pg.S.swap(next);
+            reindex();
+        }
     }
-    void polish(QModel::Counts* qc, bool final) {
-        MLPolish mp;
+    MLPolish mp;
+    void polish(QModel::Counts* qc) {
+        mp = MLPolish();
         mp.em = &cal.qm;
         mp.w = D;  // every gap shorter than a structural one fits the band
         vector<int> used(pg.S.size() + 1, 0);
-        vector<Aln> al(n);
         batch(0, n, [&](int x, Ctx& c) {
             int i = ord[x];
-            if (placed[i]) align_read(rs[i], pg, D, th, c, al[x]);
+            if (placed[i]) align(i, c);
         });
-        mp.par = par;
         for (int x = 0; x < n; ++x) {
             int i = ord[x];
-            Aln& a = al[x];
-            if (!a.ok) continue;
+            const Aln& a = alignment[i];
+            if (!placed[i] || !a.ok) continue;
             int qi = a.q0, ti = a.t0, q00 = qi;
             MLSeg sg;
             auto open = [&]() {
@@ -1159,7 +1251,7 @@ struct Builder {
                         for (int p = sg.t0; p < ti; ++p) ++used[p];
                         sg.ctr[0] = 0;
                         sg.ctr.back() = sg.m;
-                        mp.sg.push_back(sg);
+                        mp.sg.push_back(std::move(sg));
                     }
                 }
             };
@@ -1187,20 +1279,23 @@ struct Builder {
             }
             close();
         }
+        const string before = pg.S;
         mp.run(pg.S, cf.mlround);
         st[6] += mp.nedit;
         st[7] += mp.nround;
-        if (qc) mp.count(pg.S, 8, *qc);
-        if (final) mp.posterior_error(pg.S, O.E);
-        reindex();
+        if (qc) {
+            // This temporary calibration locus contributes counts only.
+            mp.count(pg.S, 8, *qc);
+            return;
+        }
+        if (before != pg.S) reindex();
     }
     void align_final() {
         O.P.clear();
         int64_t nm = 0, nc = 0;
-        vector<Aln> al(n);
-        batch(0, n, [&](int i, Ctx& c) { align_read(rs[i], pg, D, th, c, al[i]); });
+        batch(0, n, [&](int i, Ctx& c) { align(i, c); });
         for (int i = 0; i < n; ++i) {
-            Aln& a = al[i];
+            const Aln& a = alignment[i];
             placed[i] = 0;
             if (!a.ok) continue;
             RP p;
@@ -1251,7 +1346,7 @@ struct Builder {
     }
     // two near-identical stretches of S that no molecule carries together are one exon laid out twice: keep the better covered
     // copy
-    int dedup() {
+    int dedup(const string& polished, const vector<int>& kept) {
         const string& S = pg.S;
         const int SL = (int)S.size();
         if (SL < 2 * DE) return 0;
@@ -1369,8 +1464,9 @@ struct Builder {
             ca /= bi;
             cb /= bj;
             double mu = 0;
-            for (int p = g.a; p < g.a + bi; ++p) mu += O.E[p];
-            for (int p = g.b; p < g.b + bj; ++p) mu += O.E[p];
+            auto error = [&](int p) { return mp.posterior(polished, kept.empty() ? p : kept[p]); };
+            for (int p = g.a; p < g.a + bi; ++p) mu += error(p);
+            for (int p = g.b; p < g.b + bj; ++p) mu += error(p);
             if (!same_sequence(col - mt, mu, col) ||
                 2 * std::log((double)SL) - std::log(2.0) - mt * std::log(4.0) > std::log(0.01))
                 continue;
@@ -1423,7 +1519,6 @@ struct Builder {
         return nd;
     }
     void run(QModel::Counts* qc) {
-        Aln a;
         pg.S = rs[ord[0]];
         reindex();
         placed[ord[0]] = 1;
@@ -1439,18 +1534,16 @@ struct Builder {
             vector<int> todo;
             for (int x = m; x < e; ++x) todo.push_back(x);
             vector<vector<Nov>> nv(e - m);
-            vector<Aln> al(e - m);
+            vector<const Aln*> al(e - m);
             while (!todo.empty()) {
                 batch(0, (int)todo.size(), [&](int z, Ctx& c) {
                     int x = todo[z];
-                    Aln b;
                     nv[x - m].clear();
-                    al[x - m] = Aln();
-                    if (place(ord[x], b, &nv[x - m], c)) al[x - m] = std::move(b);
+                    al[x - m] = place(ord[x], nv[x - m], c);
                 });
                 vector<int> left;
                 for (int x : todo)
-                    if (!al[x - m].ok) left.push_back(x);
+                    if (!al[x - m]) left.push_back(x);
                 if (left.empty()) break;
                 // Batch unplaced components once > 12 components form (prevents O(M^2) reindex blowup on giant repeat blobs!)
                 int take = (ncomp >= 12) ? std::min<int>((int)left.size(), std::max(4, (int)left.size() / 4)) : 1;
@@ -1466,7 +1559,7 @@ struct Builder {
             }
             cv.assign(pg.S.size() + 1, 0);
             for (int x = 0; x < e - m; ++x) {
-                if (al[x].ok) add_cov(al[x], cv);
+                if (al[x]) add_cov(*al[x], cv);
                 for (auto& z : nv[x]) nov.push_back(std::move(z));
             }
             for (size_t p = 1; p < cv.size(); ++p) cv[p] += cv[p - 1];
@@ -1580,22 +1673,21 @@ struct Builder {
             vector<int> cv(pg.S.size() + 1, 0);
             vector<char> has(n, 0);
             {
-                vector<Aln> al(n);
+                vector<const Aln*> al(n);
                 batch(0, n, [&](int x, Ctx& c) {
                     vector<Nov> z;
-                    Aln b;
-                    if (place(ord[x], b, &z, c)) al[x] = std::move(b);
-                    has[x] = !z.empty() || !al[x].ok;
+                    al[x] = place(ord[x], z, c);
+                    has[x] = !z.empty() || !al[x];
                 });
                 for (int x = 0; x < n; ++x)
-                    if (al[x].ok) add_cov(al[x], cv);
+                    if (al[x]) add_cov(*al[x], cv);
             }
             for (size_t p = 1; p < cv.size(); ++p) cv[p] += cv[p - 1];
             vector<int> cvm = cv;
             for (int x = 0; x < n; ++x) {
                 if (!has[x]) continue;
                 vector<Nov> nov, none;
-                if (!place(ord[x], a, &nov) || nov.empty()) continue;
+                if (!place(ord[x], nov, cx) || nov.empty()) continue;
                 vector<Nov> ins;
                 for (auto& z : nov) {
                     double N = std::max(z.t > 0 ? cvm[z.t - 1] : 0, z.t < (int)cvm.size() ? cvm[z.t] : 0);
@@ -1621,29 +1713,26 @@ struct Builder {
             consensus(n);
             if (pg.S == s0) break;
         }
-        polish(qc, true);
-        if (qc) {
-            align_final();
-            return;
-        }
+        polish(qc);
+        if (qc) return;
         for (int r = 0; r < cf.rounds; ++r) {
             align_final();
-            const size_t s0 = pg.S.size();
-            PruneStat ps = prune(O, cf, D, cal);
+            vector<int> kept;
+            PruneStat ps = prune(O, cf, D, cal, &kept);
+            string polished = std::move(pg.S);
             pg.S = O.S;
-            bool ch = pg.S.size() != s0;
+            bool ch = pg.S.size() != polished.size();
             if (ch) {
                 reindex();
                 align_final();
             }
-            int nd = dedup();
+            int nd = dedup(polished, kept);
             ndup += nd;
             if (!ch && !nd) break;
-            polish(nullptr, true);
+            polish(nullptr);
             (void)ps;
         }
         align_final();
-        if (O.E.size() != O.S.size()) O.E.assign(O.S.size(), (float)eps);
         int un = 0;
         for (int i = 0; i < n; ++i)
             if (!placed[i]) ++un;
@@ -1928,8 +2017,6 @@ static void call_locus(LState& L, int D, const Calib& cal, vector<Iso>& out) {
     auto& P = L.P;
     const int n = (int)P.size();
     if (!n) return;
-    vector<int> cov;
-    coverage(L, cov);
     const string& S = L.S;
     const int li = L.li;
     vector<Path> g;
@@ -1949,20 +2036,10 @@ static void call_locus(LState& L, int D, const Calib& cal, vector<Iso>& out) {
         }
         Iso o;
         o.locus = li;
-        o.gid = i;
         string s;
         int c = x.s;
-        double dep = 0, er = 0;
-        int priv = 0, len = 0;
         auto addseg = [&](int a, int b) {
-            if (b <= a) return;
-            s.append(S, (size_t)a, (size_t)(b - a));
-            for (int p = a; p < b; ++p) {
-                dep += cov[p];
-                er += L.E[p];
-                if (cov[p] <= 1) ++priv;
-                ++len;
-            }
+            if (b > a) s.append(S, (size_t)a, (size_t)(b - a));
         };
         for (auto& j : x.k) {
             addseg(c, j.first);
@@ -1973,7 +2050,6 @@ static void call_locus(LState& L, int D, const Calib& cal, vector<Iso>& out) {
         o.seq = std::move(s);
         o.n_own = (int)x.r.size();
         o.n_abs = x.nabs;
-        o.njunc = (int)x.k.size();
         int64_t p_vt = 0, p_vo = 0;
         for (int ri : x.r) {
             p_vt += L.P[ri].vt;
@@ -1992,10 +2068,6 @@ static void call_locus(LState& L, int D, const Calib& cal, vector<Iso>& out) {
         }
         o.vt = p_vt;
         o.vo = p_vo;
-        o.depth = dep / std::max(1, len);
-        o.priv = (double)priv / std::max(1, len);
-        o.err = er / std::max(1, len);
-        o.nobs = x.nobs;
         {
             const int dpk = std::max(25, 2 * D);
             vector<int> vs, ve;
@@ -2091,53 +2163,62 @@ static Pilot pilot_error(const vector<Read>& R, int threads, bool stranded = fal
     const size_t N = R.size();
     if (N < 2) return P;
     double G = 0;
-    for (auto& r : R) G += r.s.size();
+    for (auto& r : R) G += r.size();
     P.meanL = G / N;
     const size_t M = std::min<size_t>(N, 20000);
     vector<uint32_t> id(M);
     for (size_t i = 0; i < M; ++i) id[i] = (uint32_t)(i * N / M);
     double g = 0;
-    for (auto i : id) g += R[i].s.size();
+    for (auto i : id) g += R[i].size();
     const int k = std::min(31, std::max(9, ((int)std::ceil(std::log(std::max(16.0, 2 * g)) / std::log(4.0))) | 1));
-    struct E {
-        uint64_t h;
-        uint32_t r;
-        uint32_t p;
-    };
-    vector<vector<Seed>> sd(M);
-#pragma omp parallel for schedule(dynamic, 64) num_threads(threads)
-    for (size_t i = 0; i < M; ++i) get_seeds(R[id[i]].s, k, 3, sd[i]);
-    vector<E> v;
-    for (size_t i = 0; i < M; ++i)
-        for (auto& x : sd[i]) v.push_back({x.h, (uint32_t)i, (x.pos << 1) | x.rev});
-    std::sort(v.begin(), v.end(), [](const E& a, const E& b) {
-        if (a.h != b.h) return a.h < b.h;
-        if (a.r != b.r) return a.r < b.r;
-        return a.p < b.p;
-    });
-    // partner with most shared seeds among the first few longer reads carrying each seed
-    std::unordered_map<uint64_t, int> cnt;
-    for (size_t x = 0; x < v.size();) {
-        size_t y = x;
-        while (y < v.size() && v[y].h == v[x].h) ++y;
-        const size_t m = std::min<size_t>(y - x, 6);
-        for (size_t a = 0; a < m; ++a)
-            for (size_t b = a + 1; b < m; ++b) {
-                const E &ea = v[x + a], &eb = v[x + b];
-                if (ea.r != eb.r && (!stranded || (((ea.p ^ eb.p) & 1) == 0))) ++cnt[((uint64_t)eb.r << 33) | ((uint64_t)ea.r << 1) | ((ea.p ^ eb.p) & 1)];
+    // The first six occurrences (not the first six distinct reads) vote in
+    // original rank/position order. Work one query at a time so no global
+    // read-pair count map survives pilot calibration.
+    auto seq = [&](size_t i) { return R[id[i]].seq(); };
+    SeedPlan plan(M, threads, k, 3, seq);
+    vector<uint64_t> best(M, UINT64_MAX);
+    auto choose = [&]<class Slot>() {
+        SeedTable<Slot> table(std::move(plan), seq);
+#pragma omp parallel num_threads(threads)
+        {
+            vector<int> cnt(2 * M, 0);
+            vector<size_t> touched;
+#pragma omp for schedule(dynamic, 64)
+            for (size_t i = 0; i < M; ++i) {
+                const auto& row = table.rows[i];
+                touched.clear();
+                size_t t = row.start, last = t + row.shared;
+                while (t < last) {
+                    Slot group = table.hits[t++].group;
+                    while (t < last && table.hits[t].group == group) ++t;
+                    size_t end = std::min(table.limit(group), (size_t)group + 6);
+                    for (size_t b = (size_t)group + 1; b < end; ++b) {
+                        Slot q = table.post[b];
+                        if ((q >> 1) != i) continue;
+                        for (size_t a = group; a < b; ++a) {
+                            Slot x = table.post[a] ^ (q & 1);
+                            if ((x >> 1) == i || (stranded && (x & 1))) continue;
+                            if (!cnt[x]++) touched.push_back(x);
+                        }
+                    }
+                }
+                int top = 0;
+                for (size_t key : touched) {
+                    int v = cnt[key];
+                    if (v >= 4 && (v > top || (v == top && key < best[i]))) {
+                        best[i] = key;
+                        top = v;
+                    }
+                    cnt[key] = 0;
+                }
             }
-        x = y;
-    }
-    std::unordered_map<uint32_t, pair<int, uint64_t>> best;
-    for (auto& c : cnt) {
-        if (c.second < 4) continue;
-        uint32_t q = (uint32_t)(c.first >> 33);
-        auto& b = best[q];
-        if (c.second > b.first || (c.second == b.first && c.first < b.second)) b = {c.second, c.first};
-    }
+        }
+    };
+    if (plan.narrow()) choose.template operator()<uint32_t>();
+    else choose.template operator()<uint64_t>();
     vector<pair<uint32_t, uint64_t>> pr;
-    for (auto& b : best) pr.push_back({b.first, b.second.second});
-    std::sort(pr.begin(), pr.end());
+    for (size_t i = 0; i < M; ++i)
+        if (best[i] != UINT64_MAX) pr.push_back({(uint32_t)i, ((uint64_t)i << 33) | best[i]});
     const size_t np = std::min<size_t>(pr.size(), 4000);
     vector<double> dv(np, -1);
     vector<std::array<int, 64>> rl(np);
@@ -2149,9 +2230,10 @@ static Pilot pilot_error(const vector<Read>& R, int threads, bool stranded = fal
         for (size_t z = 0; z < np; ++z) {
             const uint64_t key = pr[z * pr.size() / np].second;
             const Read &q = R[id[(uint32_t)(key >> 33)]], &t = R[id[(uint32_t)((key >> 1) & 0xFFFFFFFFu)]];
-            string qs = (key & 1) ? revcomp(q.s) : q.s;
+            string qs = q.seq();
+            if (key & 1) qs = revcomp(qs);
             PG pg;
-            pg.S = t.s;
+            pg.S = t.seq();
             pg.k = 11;
             pg.index();
             Aln a;
@@ -2162,7 +2244,7 @@ static Pilot pilot_error(const vector<Read>& R, int threads, bool stranded = fal
             for (size_t o = 0; o < a.c.size(); ++o) {
                 auto& c = a.c[o];
                 if (c.op == OM) {
-                    for (int y = 0; y < c.len; ++y) nm += qs[qi + y] != t.s[ti + y];
+                    for (int y = 0; y < c.len; ++y) nm += qs[qi + y] != pg.S[ti + y];
                     col += c.len;
                     qi += c.len;
                     ti += c.len;
@@ -2178,8 +2260,8 @@ static Pilot pilot_error(const vector<Read>& R, int threads, bool stranded = fal
             // Reject chance homopolymer / low-complexity alignments whose identity does not clearly exceed base-composition chance!
             int qc4[4] = {0, 0, 0, 0}, tc4[4] = {0, 0, 0, 0};
             for (char ch : qs) { int b = b2i(ch); if (b >= 0) ++qc4[b]; }
-            for (char ch : t.s) { int b = b2i(ch); if (b >= 0) ++tc4[b]; }
-            double p_ch = 0.0, qtot = std::max(1.0, (double)qs.size()), ttot = std::max(1.0, (double)t.s.size());
+            for (char ch : pg.S) { int b = b2i(ch); if (b >= 0) ++tc4[b]; }
+            double p_ch = 0.0, qtot = std::max(1.0, (double)qs.size()), ttot = std::max(1.0, (double)t.size());
             for (int b = 0; b < 4; ++b) p_ch += (qc4[b] / qtot) * (tc4[b] / ttot);
             double div_z = (double)nm / std::max(1, col);
             if (1.0 - div_z < p_ch + 0.18 || div_z > 0.30) continue;
@@ -2243,66 +2325,376 @@ static Pilot pilot_error(const vector<Read>& R, int threads, bool stranded = fal
 
     return P;
 }
-static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
-#ifdef _OPENMP
-    struct OmpThreadGuard {
-        int prev;
-        explicit OmpThreadGuard(int nt) : prev(omp_get_max_threads()) {
-            if (nt > 0) omp_set_num_threads(nt);
+// A shared vocabulary serves both greedy passes. Build ordered postings of
+// *all* potential parents; eligibility is checked before a decision is made.
+struct ContigIndex {
+    static constexpr int k = 13, step = 4;
+    static constexpr uint32_t mask = (1u << (2 * k)) - 1u;
+    static constexpr unsigned cap = 64;  // first-pass occurrence cap
+    using Row = std::array<vector<uint32_t>, 2>;
+    vector<Row> keys;
+    vector<vector<uint32_t>> queries;
+    vector<size_t> offset;
+    vector<uint32_t> posting;
+
+    template<class Emit>
+    static void words(const string& s, bool rev, Emit emit) {
+        uint32_t f = 0;
+        int valid = 0, n = (int)s.size();
+        for (int i = 0; i < n; ++i) {
+            int b = b2i(s[rev ? n - 1 - i : i]);
+            if (b < 0) { f = valid = 0; continue; }
+            f = ((f << 2) | (uint32_t)(rev ? 3-b : b)) & mask;
+            if (++valid >= k) emit(f, i - k + 1);
         }
-        ~OmpThreadGuard() { omp_set_num_threads(prev); }
-    } omp_guard(cf.threads);
-#endif
-    Timer tm;
-    const size_t N = R.size();
-    auto canon = [](Read& r) {
-        string rc = revcomp(r.s);
-        if (rc < r.s) {
-            r.s.swap(rc);
-            std::reverse(r.q.begin(), r.q.end());
-            r.flip ^= 1;
-            r.tail = -r.tail;
-        }
-    };
-    auto order = [&]() {
-        R.erase(std::remove_if(R.begin(), R.end(), [](const Read& r) { return r.s.size() < 100; }), R.end());
-        std::sort(R.begin(), R.end(), [](const Read& a, const Read& b) {
-            if (a.s.size() != b.s.size()) return a.s.size() > b.s.size();
-            if (a.s != b.s) return a.s < b.s;
-            if (a.q != b.q) return a.q < b.q;
-            if (a.tail != b.tail) return a.tail < b.tail;
-            return a.flip < b.flip;
-        });
-    };
-#pragma omp parallel for schedule(dynamic, 256)
-    for (size_t i = 0; i < N; ++i) {
-        Read& r = R[i];
-        for (char& c : r.s) {
-            int b = b2i(c);
-            c = b >= 0 ? I2B[b] : 'N';
-        }
-        int ta = tail_len(r.s, 'A', true);
-        int tt = cf.stranded ? 0 : tail_len(r.s, 'T', false);
-        if (ta + tt + 50 > (int)r.s.size()) {
-            r.s.clear();
-            continue;
-        }
-        if (r.q.size() != r.s.size()) r.q.clear();
-        if (ta) {
-            r.s.resize(r.s.size() - ta);
-            if (!r.q.empty()) r.q.resize(r.s.size());
-        }
-        if (tt) {
-            r.s.erase(0, tt);
-            if (!r.q.empty()) r.q.erase(0, tt);
-        }
-        r.tail = cf.stranded ? (ta > 0 ? 1 : 0) : ((ta > tt) ? 1 : (tt > ta ? -1 : 0));
-        if (!cf.stranded) canon(r);
     }
+    ContigIndex(const vector<Iso>& contigs, bool stranded) : keys(contigs.size()), queries(contigs.size()) {
+        // A singleton cannot match any predecessor. Rank the shared words
+        // with one bit each plus one 32-bit prefix per 64-bit block.
+        vector<uint64_t> shared((mask >> 6) + 1), seen(shared.size()), indexed(shared.size());
+        vector<uint32_t> rank(shared.size());
+        for (auto& c : contigs)
+            for (int rev = 0; rev <= int(!stranded); ++rev) {
+                words(c.seq, rev, [&](uint32_t word, int p) {
+                    // Query every forward position, but index only step-spaced
+                    // positions on each strand, including the forward strand.
+                    if (rev && p % step) return;
+                    size_t x = word >> 6;
+                    uint64_t bit = 1ULL << (word & 63);
+                    if (!(p % step)) indexed[x] |= bit;
+                    shared[x] |= seen[x] & bit;
+                    seen[x] |= bit;
+                });
+            }
+        uint32_t n = 0;
+        for (size_t i = 0; i < shared.size(); ++i) {
+            shared[i] &= indexed[i];
+            rank[i] = n;
+            n += std::popcount(shared[i]);
+        }
+        offset.resize((size_t)n + 1);
+#pragma omp parallel for schedule(dynamic, 8)
+        for (size_t i = 0; i < contigs.size(); ++i) {
+            for (int rev = 0; rev <= int(!stranded); ++rev) {
+                auto& row = keys[i][rev];
+                words(contigs[i].seq, rev, [&](uint32_t word, int p) {
+                    if (rev && p % step) return;
+                    size_t x = word >> 6;
+                    uint64_t bit = 1ULL << (word & 63);
+                    if (!(shared[x] & bit)) return;
+                    uint32_t id = rank[x] + std::popcount(shared[x] & (bit - 1));
+                    if (!rev) queries[i].push_back(id);
+                    if (!(p % step)) row.push_back(id);
+                });
+            }
+        }
+    }
+    void order(const vector<uint32_t>& ids) {
+        std::fill(offset.begin(), offset.end(), 0);
+        for (uint32_t id : ids)
+            for (auto& row : keys[id])
+                for (auto x : row) ++offset[x + 1];
+        std::partial_sum(offset.begin(), offset.end(), offset.begin());
+        posting.resize(offset.back());
+        // Descend so equal words are stable by rank and orientation.
+        for (size_t i = ids.size(); i-- > 0;)
+            for (int rev = 1; rev >= 0; --rev)
+                for (auto x : keys[ids[i]][rev]) posting[--offset[x + 1]] = (uint32_t)(2*i + rev);
+        for (size_t i = 0; i + 1 < offset.size(); ++i) offset[i] = offset[i+1];
+        offset.back() = posting.size();
+    }
+};
+
+// A target word contributes an anchor if it occurs exactly once, but a
+// repeated occurrence still interrupts a missing-word run. Index the query
+// once and stamp only matching words on each target scan. This is the exact
+// transpose of building a full position hash for every candidate parent.
+struct ContigQuery {
+    static constexpr int k = ContigIndex::k;
+    struct Match { uint32_t word = UINT32_MAX, stamp = 0; int pos = -1; };
+    vector<Match> table;
+    vector<size_t> slot;
+    vector<pair<int, int>> hits;
+    uint32_t epoch = 0;
+    int shift = 0;
+    size_t locate(uint32_t word) const {
+        size_t t = (uint64_t(word) * 0x9e3779b97f4a7c15ULL) >> shift;
+        while (table[t].word != UINT32_MAX && table[t].word != word) t = (t + 1) & (table.size() - 1);
+        return t;
+    }
+    void prepare(const string& q) {
+        size_t n = std::bit_ceil(std::max<size_t>(2 * q.size(), 2));
+        table.assign(n, Match{});
+        shift = 64 - std::countr_zero(n);
+        slot.assign(q.size(), SIZE_MAX);
+        ContigIndex::words(q, false, [&](uint32_t word, int p) {
+            size_t t = locate(word);
+            table[t].word = word;
+            slot[p] = t;
+        });
+        epoch = 0;
+    }
+    bool chain(const string& target, bool rev, int& qlo, int& qhi, int& tlo, int& thi,
+               int& qcov, int& mbase, int& max_indel_diff, int& max_miss_run) {
+        ++epoch;
+        ContigIndex::words(target, rev, [&](uint32_t word, int p) {
+            auto& m = table[locate(word)];
+            if (m.word != word) return;
+            m.pos = m.stamp == epoch ? -1 : p;
+            m.stamp = epoch;
+        });
+        hits.clear();
+        for (size_t qp = 0; qp + k <= slot.size(); qp += 2) {
+            if (slot[qp] == SIZE_MAX) continue;
+            auto& m = table[slot[qp]];
+            if (m.stamp == epoch && m.pos >= 0) hits.push_back({(int)qp, m.pos});
+        }
+        if (hits.size() < 5) return false;
+        int ns = 0, cq = 0, ct = 0, mi = 0, mb = 0;
+        if (!pair_chain(hits, k, ns, cq, ct, mi, mb, &qlo, &qhi, &tlo, &thi)) return false;
+        qcov = cq;
+        mbase = mb;
+        max_indel_diff = std::abs((qhi - qlo) - (thi - tlo));
+        int cur = 0;
+        max_miss_run = 0;
+        for (int p = qlo; p <= qhi - k; ++p) {
+            if (slot[p] == SIZE_MAX || table[slot[p]].stamp == epoch) cur = 0;
+            else max_miss_run = std::max(max_miss_run, ++cur);
+        }
+        return (ns >= 5 && cq >= 80);
+    }
+};
+
+struct ContigEvidence {
+    uint32_t tag;
+    int qlo = 0, qhi = 0, tlo = 0, thi = 0, qcov = 0, mb = 0, idiff = 0, miss = 0;
+};
+struct ContigPrediction {
+    vector<ContigEvidence> matches;
+    bool capped = false;
+};
+
+// Compute the geometric work in parallel as if every prior contig survived.
+// A rejection can only affect the top set if it removes one of the leaders
+// or frees a slot in a capped posting. In either case re-rank against the
+// exact surviving prefix. Support and orientation updates remain serial.
+template<class Decide>
+static void greedy_contigs(vector<Iso>& r, vector<uint32_t>& ids, ContigIndex& index,
+                           bool distinct, int dup_tol, Decide&& discard) {
+    using Evidence = ContigEvidence;
+    index.order(ids);
+    const size_t n = ids.size();
+    vector<uint8_t> removed(n), changed(index.offset.size());
+    struct Scratch {
+        ContigQuery query;
+        vector<int> votes;
+        vector<uint32_t> touched;
+        vector<pair<int, uint32_t>> best;
+    };
+    auto predict = [&](size_t i, Scratch& s, const vector<Evidence>* prior) {
+        ContigPrediction out;
+        s.votes.resize(2 * n);
+        s.touched.clear();
+        s.best.clear();
+        for (auto word : index.queries[ids[i]]) {
+            uint32_t prev = UINT32_MAX;
+            unsigned used = 0;
+            for (size_t p = index.offset[word]; p < index.offset[word + 1]; ++p) {
+                uint32_t t = index.posting[p];
+                if ((t >> 1) >= i) break;
+                if (removed[t >> 1] || (distinct && t == prev)) continue;
+                if (!distinct && used == ContigIndex::cap) { out.capped = true; break; }
+                if (!s.votes[t]++) s.touched.push_back(t);
+                prev = t;
+                ++used;
+            }
+        }
+        for (auto t : s.touched) {
+            if (s.votes[t] >= 4) s.best.push_back({s.votes[t], t});
+            s.votes[t] = 0;
+        }
+        // The ordered ID of a surviving parent is monotone in its original
+        // position, so this tie break is unchanged by skipping removed IDs.
+        size_t take = std::min<size_t>(16, s.best.size());
+        std::partial_sort(s.best.begin(), s.best.begin() + take, s.best.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        const string& q = r[ids[i]].seq;
+        bool prepared = false;
+        out.matches.reserve(take);
+        for (size_t j = 0; j < take; ++j) {
+            uint32_t tag = s.best[j].second;
+            if (prior) {
+                auto x = std::find_if(prior->begin(), prior->end(), [tag](const Evidence& a) { return a.tag == tag; });
+                if (x != prior->end()) { out.matches.push_back(*x); continue; }
+            }
+            Evidence e{tag};
+            const string& t = r[ids[tag >> 1]].seq;
+            if (!distinct || t.size() > q.size() + dup_tol) {
+                if (!prepared) { s.query.prepare(q); prepared = true; }
+                if (!s.query.chain(t, tag & 1, e.qlo, e.qhi, e.tlo, e.thi, e.qcov, e.mb, e.idiff, e.miss)) e.qcov = 0;
+            }
+            out.matches.push_back(e);
+        }
+        return out;
+    };
+    vector<ContigPrediction> predictions(n);
+#pragma omp parallel
+    {
+        Scratch scratch;
+#pragma omp for schedule(dynamic, 8)
+        for (size_t i = 0; i < n; ++i) predictions[i] = predict(i, scratch, nullptr);
+    }
+    Scratch scratch;
+    for (size_t i = 0; i < n; ++i) {
+        auto& p = predictions[i];
+        bool refresh = false;
+        for (auto& e : p.matches) if (removed[e.tag >> 1]) { refresh = true; break; }
+        if (p.capped && !refresh)
+            for (auto w : index.queries[ids[i]]) if (changed[w]) { refresh = true; break; }
+        if (refresh) p = predict(i, scratch, &p.matches);
+        if (!discard(r[ids[i]], p.matches)) continue;
+        removed[i] = 1;
+        if (!distinct) {
+            for (auto& strand : index.keys[ids[i]])
+                for (auto w : strand)
+                    if (index.offset[w+1] - index.offset[w] > ContigIndex::cap) changed[w] = 1;
+        }
+    }
+    size_t keep = 0;
+    for (size_t i = 0; i < n; ++i) if (!removed[i]) ids[keep++] = ids[i];
+    ids.resize(keep);
+}
+
+static void consolidate(vector<Iso>& r, const Cfg& cf, int D) {
+    // Cross-locus post-polish consolidation (exact 13-mer chaining over polished contigs):
+    //   1) Collapse near-identical contigs split across loci by mutual-overlap bounds;
+    //   2) Absorb unsharp truncated degradation cohorts into their full-length parent (preserving sharp alt-TSS/nested genes);
+    //   3) Remove residual fused chimeric contigs whose disjoint left & right halves match two higher-support kept contigs.
+    if (r.size() > 1) {
+        vector<uint32_t> ids(r.size());
+        std::iota(ids.begin(), ids.end(), 0u);
+        std::stable_sort(ids.begin(), ids.end(), [&](uint32_t i, uint32_t j) {
+            const Iso& a = r[i];
+            const Iso& b = r[j];
+            int sa = a.n_own + a.n_abs, sb = b.n_own + b.n_abs;
+            if (sa != sb) return sa > sb;
+            if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
+            return a.seq < b.seq;
+        });
+        const int dup_tol = std::max(1, D - 1);
+        ContigIndex index(r, cf.stranded);
+        greedy_contigs(r, ids, index, false, dup_tol, [&](Iso& cand, const vector<ContigEvidence>& matches) {
+            const int ql = (int)cand.seq.size();
+            const int c_sup = cand.n_own + cand.n_abs;
+            bool drop = false;
+            struct Arm { int qlo, qhi, p_sup; uint32_t kid; };
+            vector<Arm> arms;
+            for (const auto& e : matches) {
+                if (!e.qcov) continue;
+                uint32_t kid = e.tag >> 1;
+                bool rev = (e.tag & 1u) != 0;
+                Iso& par = r[ids[kid]];
+                const int pl = (int)par.seq.size();
+                const int p_sup = par.n_own + par.n_abs;
+                const int qlo = e.qlo, qhi = e.qhi, tlo = e.tlo, thi = e.thi;
+                const int qcov = e.qcov, mb = e.mb, idiff = e.idiff, max_miss = e.miss;
+                // Require contiguous ungapped match with no swapped-exon bubble before collapsing!
+                const int qspan = std::max(1, qhi - qlo);
+                const bool ungapped = (idiff <= dup_tol && mb * 100 >= qspan * 70 && max_miss < std::max(35, D + 15));
+                // (a) Cross-locus near-identical duplicate collapse (length diff < D, ungapped >= 85% span)
+                if (ungapped && std::abs(ql - pl) <= dup_tol && qcov * 100 >= ql * 85 && (thi - tlo) * 100 >= pl * 85) {
+                    par.n_abs += c_sup;
+                    par.vt += rev ? -cand.vt : cand.vt;
+                    par.vo += rev ? -cand.vo : cand.vo;
+                    drop = true;
+                    break;
+                }
+                // Collect disjoint cross-gene arm alignments for low-frequency residual chimeric-contig detection
+                // (< 10% of each parent gene preserves biological tandem repeats like UBB/UBC and convergent 3'-UTR readthroughs).
+                if (ql >= 350 && qcov >= 120 && qcov * 100 < ql * 82 && p_sup >= 10 * c_sup) {
+                    arms.push_back({qlo, qhi, p_sup, kid});
+                }
+            }
+            if (!drop && arms.size() >= 2) {
+                for (size_t a = 0; a < arms.size() && !drop; ++a) {
+                    for (size_t b = a + 1; b < arms.size(); ++b) {
+                        if (arms[a].kid == arms[b].kid) continue;
+                        const Arm* L_arm = &arms[a];
+                        const Arm* R_arm = &arms[b];
+                        if (L_arm->qlo > R_arm->qlo) std::swap(L_arm, R_arm);
+                        int ov = L_arm->qhi - R_arm->qlo;
+                        int span_l = L_arm->qhi - L_arm->qlo;
+                        int span_r = R_arm->qhi - R_arm->qlo;
+                        int tot_cov = std::max(0, span_l + span_r - std::max(0, ov));
+                        if (ov <= 200 && L_arm->qlo <= 150 && (ql - R_arm->qhi) <= 150 && tot_cov * 100 >= ql * 75) {
+                            drop = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return drop;
+        });
+        // Pass 2 (length descending over surviving non-chimeric contigs): absorb ungapped contained fragments
+        // into longer parents (preserving sharp-end alt-TSS >= 0.25x parent and sharp interior promoters).
+        if (ids.size() > 1) {
+            std::stable_sort(ids.begin(), ids.end(), [&](uint32_t i, uint32_t j) {
+                const Iso& a = r[i];
+                const Iso& b = r[j];
+                if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
+                int sa = a.n_own + a.n_abs, sb = b.n_own + b.n_abs;
+                if (sa != sb) return sa > sb;
+                return a.seq < b.seq;
+            });
+            greedy_contigs(r, ids, index, true, dup_tol, [&](Iso& cand, const vector<ContigEvidence>& matches) {
+                const int ql = (int)cand.seq.size();
+                const int c_sup = cand.n_own + cand.n_abs;
+                bool drop = false;
+                for (const auto& e : matches) {
+                    if (!e.qcov) continue;
+                    uint32_t kid = e.tag >> 1;
+                    bool rev = (e.tag & 1u) != 0;
+                    Iso& par = r[ids[kid]];
+                    const int pl = (int)par.seq.size();
+                    const int p_sup = par.n_own + par.n_abs;
+                    const int qlo = e.qlo, qhi = e.qhi, tlo = e.tlo, thi = e.thi;
+                    const int qcov = e.qcov, mb = e.mb, idiff = e.idiff, max_miss = e.miss;
+                    const int qspan = std::max(1, qhi - qlo);
+                    const bool ungapped = (idiff <= dup_tol && mb * 100 >= qspan * 70 && max_miss < std::max(35, D + 15));
+                    if (ungapped && qcov * 100 >= ql * 85 && qlo <= 100 && (ql - qhi) <= 100) {
+                        bool shares_end = (tlo <= 120 || (pl - thi) <= 120);
+                        bool is_sharp_iso = (cand.sharp_5p && cand.sharp_3p);
+                        if ((shares_end && (!is_sharp_iso || c_sup * 4 < p_sup)) ||
+                            (!is_sharp_iso && c_sup * 4 < p_sup)) {
+                            par.n_abs += c_sup;
+                            par.vt += rev ? -cand.vt : cand.vt;
+                            par.vo += rev ? -cand.vo : cand.vo;
+                            drop = true;
+                            break;
+                        }
+                    }
+                }
+                return drop;
+            });
+        }
+        vector<Iso> kept;
+        kept.reserve(ids.size());
+        for (auto i : ids) kept.push_back(std::move(r[i]));
+        r.swap(kept);
+    }
+}
+
+static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
+    Timer tm;
+    auto order = [&]() {
+        R.erase(std::remove_if(R.begin(), R.end(), [](const Read& r) { return r.size() < 100; }), R.end());
+        std::sort(R.begin(), R.end(), Read::before);
+    };
     order();
     Pilot pi = pilot_error(R, cf.threads, cf.stranded);
     double G = 0;
-    for (auto& r : R) G += r.s.size();
+    for (auto& r : R) G += r.size();
     double eps =
         cf.eps > 0 ? cf.eps : pi.eps;  // seeds: shortest length that is unique in the sample, longer while >= 74% of seeds
                                        // survive two reads' errors; density so that a 200-base overlap still shares ~8 seeds
@@ -2323,45 +2715,64 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
     if (cf.verbose)
         fprintf(stderr, "[layout] reads=%zu bases=%.1fM k=%d w=%d eps=%.4f D=%d %.1fs\n", R.size(), G / 1e6, k, w, eps, D,
                 tm.s());
-    if (cf.chim)
-        for (int it = 0; it < 2; ++it) {
-            vector<ChimSplit> ch;
-            cluster_reads(R, cf, k, w, &ch);
-            if (ch.empty()) break;
-            for (auto& c : ch) {
-                Read b;
-                {
+    // For fixed k,w, a split only clips and perhaps reverses existing hits.
+    // Build one index, restore exactly the new rank order after each cut, then
+    // release both directions of the table before any locus is polished.
+    auto seq = [&](size_t i) { return R[i].seq(); };
+    SeedPlan plan(R.size(), cf.threads, k, w, seq);
+    auto group = [&]<class Slot, class Pos>() {
+        SeedTable<Slot, Pos> index(std::move(plan), seq);
+        if (cf.verbose) fprintf(stderr, "[layout] seeds k=%d w=%d n=%zu %.1fs\n", k, w, index.hits.size(), tm.s());
+        for (size_t i = 0; i < R.size(); ++i) R[i].source = i;
+        Overlaps<Pos> ov(R.size(), cf.threads);
+        if (cf.chim)
+            for (int it = 0; it < 2; ++it) {
+                vector<ChimSplit> ch;
+                cluster_reads(R, cf, k, w, index, ov, &ch);
+                if (ch.empty()) break;
+                const size_t old_n = R.size();
+                for (auto& c : ch) {
                     Read& r = R[c.r];
-                    b.name = r.name + "/2";
-                    b.s = r.s.substr((size_t)c.r_beg);
-                    if (!r.q.empty()) {
-                        b.q = r.q.substr((size_t)c.r_beg);
-                        r.q.resize((size_t)c.l_end);
+                    Read b;
+                    const size_t length = r.size();
+                    string left = r.seq(), lq = r.qual();
+                    string right = left.substr((size_t)c.r_beg), rq;
+                    left.resize((size_t)c.l_end);
+                    if (!lq.empty()) {
+                        rq = lq.substr((size_t)c.r_beg);
+                        lq.resize((size_t)c.l_end);
                     }
                     b.tail = r.tail > 0 ? r.tail : 0;
+                    int original_flip = r.flip;
                     b.flip = r.flip;
-                    r.name += "/1";
-                    r.s.resize((size_t)c.l_end);
                     r.tail = r.tail < 0 ? r.tail : 0;
-                    // Trim any newly exposed internal poly(A)/poly(T) linker left at the freshly cut ends.
-                    int ta_l = tail_len(r.s, 'A', true);
-                    if (ta_l > 0 && ta_l + 50 <= (int)r.s.size()) {
-                        r.s.resize(r.s.size() - ta_l);
-                        if (!r.q.empty()) r.q.resize(r.s.size());
+                    // Trim newly exposed internal linkers at the cut ends only.
+                    int ta_l = tail_len(left, 'A', true);
+                    if (ta_l > 0 && ta_l + 50 <= (int)left.size()) {
+                        left.resize(left.size() - ta_l);
+                        if (!lq.empty()) lq.resize(left.size());
                     }
-                    int tt_r = tail_len(b.s, 'T', false);
-                    if (tt_r > 0 && tt_r + 50 <= (int)b.s.size()) {
-                        b.s.erase(0, (size_t)tt_r);
-                        if (!b.q.empty()) b.q.erase(0, (size_t)tt_r);
+                    int tt_r = tail_len(right, 'T', false);
+                    if (tt_r > 0 && tt_r + 50 <= (int)right.size()) {
+                        right.erase(0, (size_t)tt_r);
+                        if (!rq.empty()) rq.erase(0, (size_t)tt_r);
                     }
-                    if (!cf.stranded) canon(r);
+                    r.canonical(left, lq, cf.stranded);
+                    b.canonical(right, rq, cf.stranded);
+                    index.split(r, b, length - b.size(), original_flip);
+                    R.push_back(std::move(b));
                 }
-                if (!cf.stranded) canon(b);
-                R.push_back(std::move(b));
+                order();
+                ov.reorder(R);
+                index.reorder(R, old_n);
             }
-            order();
-        }
-    auto L = cluster_reads(R, cf, k, w);
+        return cluster_reads(R, cf, k, w, index, ov);
+    };
+    auto sized = [&]<class Slot>() {
+        return R.empty() || R.front().size() <= UINT16_MAX
+            ? group.template operator()<Slot, uint16_t>() : group.template operator()<Slot, uint32_t>();
+    };
+    auto L = plan.narrow() ? sized.template operator()<uint32_t>() : sized.template operator()<uint64_t>();
     vector<LState> S(L.size());
     std::array<double, 8> st{};
     // the sample's own deep loci teach the base-error and structural-noise rates
@@ -2412,20 +2823,11 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
                     tm.s());
     }
     long ndup = 0;
-    size_t ngiant = 0;
-    while (ngiant < L.size() && cf.threads > 1 && L[ngiant].rid.size() * (size_t)cf.threads > R.size()) ++ngiant;
-    for (size_t i = 0; i < ngiant; ++i) {
-        Builder b(R, L[i], (int)i, cf, eps, D, cal, S[i], st);
-        S[i].li = (int)i;
-        b.par = true;
-        b.run(nullptr);
-        ndup += b.ndup;
-    }
 #pragma omp parallel reduction(+ : ndup)
     {
         std::array<double, 8> s{};
 #pragma omp for schedule(dynamic, 1)
-        for (size_t i = ngiant; i < L.size(); ++i) {
+        for (size_t i = 0; i < L.size(); ++i) {
             Builder b(R, L[i], (int)i, cf, eps, D, cal, S[i], s);
             S[i].li = (int)i;
             b.run(nullptr);
@@ -2463,258 +2865,11 @@ static vector<Iso> run_layout(vector<Read>& R, Cfg cf, int* out_k = nullptr) {
         for (auto& x : v) {
             r.push_back(std::move(x));
         }
-    // Cross-locus post-polish consolidation (exact 13-mer chaining over polished contigs):
-    //   1) Collapse near-identical contigs split across loci by mutual-overlap bounds;
-    //   2) Absorb unsharp truncated degradation cohorts into their full-length parent (preserving sharp alt-TSS/nested genes);
-    //   3) Remove residual fused chimeric contigs whose disjoint left & right halves match two higher-support kept contigs.
-    if (r.size() > 1) {
-        std::stable_sort(r.begin(), r.end(), [](const Iso& a, const Iso& b) {
-            int sa = a.n_own + a.n_abs, sb = b.n_own + b.n_abs;
-            if (sa != sb) return sa > sb;
-            if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
-            return a.seq < b.seq;
-        });
-        constexpr int KD = 13;
-        constexpr uint32_t KMK = (1u << (2 * KD)) - 1u;
-        constexpr int STEP = 4;
-        std::unordered_map<uint32_t, vector<uint32_t>> idx;
-        idx.reserve(r.size() * 64);
-        vector<Iso> kept;
-        kept.reserve(r.size());
-        auto extract_km = [&](const string& s, vector<pair<uint32_t, int>>& out_k, int step = 0) {
-            if (step <= 0) step = STEP;
-            out_k.clear();
-            uint32_t f = 0; int v = 0;
-            for (int p = 0; p < (int)s.size(); ++p) {
-                int b = b2i(s[p]);
-                if (b < 0) { v = 0; f = 0; continue; }
-                f = ((f << 2) | (uint32_t)b) & KMK;
-                if (++v >= KD) {
-                    int pos = p - KD + 1;
-                    if (step == 1 || (pos % step) == 0) out_k.push_back({f, pos});
-                }
-            }
-        };
-        auto index_kept = [&](uint32_t kid, const string& s) {
-            vector<pair<uint32_t, int>> fwd;
-            extract_km(s, fwd);
-            for (auto& kv : fwd) {
-                auto& lst = idx[kv.first];
-                if (lst.size() < 64) lst.push_back((kid << 1) | 0u);
-            }
-            if (!cf.stranded) {
-                string rs = revcomp(s);
-                vector<pair<uint32_t, int>> rev;
-                extract_km(rs, rev);
-                for (auto& kv : rev) {
-                    auto& lst = idx[kv.first];
-                    if (lst.size() < 64) lst.push_back((kid << 1) | 1u);
-                }
-            }
-        };
-        auto chain_contigs = [&](const string& q, const string& t, int& qlo, int& qhi, int& tlo, int& thi, int& qcov, int& mbase, int& max_indel_diff, int& max_miss_run) -> bool {
-            const int ql = (int)q.size(), tl = (int)t.size();
-            std::unordered_map<uint32_t, int> tpos;
-            tpos.reserve((size_t)tl);
-            uint32_t f = 0; int v = 0;
-            for (int p = 0; p < tl; ++p) {
-                int b = b2i(t[p]);
-                if (b < 0) { v = 0; f = 0; continue; }
-                f = ((f << 2) | (uint32_t)b) & KMK;
-                if (++v >= KD) {
-                    auto it = tpos.find(f);
-                    if (it == tpos.end()) tpos.emplace(f, p - KD + 1);
-                    else it->second = -1;
-                }
-            }
-            vector<pair<int, int>> hits;
-            f = 0; v = 0;
-            for (int p = 0; p < ql; ++p) {
-                int b = b2i(q[p]);
-                if (b < 0) { v = 0; f = 0; continue; }
-                f = ((f << 2) | (uint32_t)b) & KMK;
-                if (++v >= KD) {
-                    int qp = p - KD + 1;
-                    if ((qp % 2) != 0) continue;
-                    auto it = tpos.find(f);
-                    if (it != tpos.end() && it->second >= 0) hits.push_back({qp, it->second});
-                }
-            }
-            if (hits.size() < 5) return false;
-            int ns = 0, cq = 0, ct = 0, mi = 0, mb = 0;
-            if (!pair_chain(hits, KD, ns, cq, ct, mi, mb, &qlo, &qhi, &tlo, &thi)) return false;
-            qcov = cq;
-            mbase = mb;
-            max_indel_diff = std::abs((qhi - qlo) - (thi - tlo));
-            int cur_m = 0, max_m = 0;
-            f = 0; v = 0;
-            for (int p = std::max(0, qlo); p < std::min(ql, qhi); ++p) {
-                int b = b2i(q[p]);
-                if (b < 0) { v = 0; f = 0; cur_m = 0; continue; }
-                f = ((f << 2) | (uint32_t)b) & KMK;
-                if (++v >= KD) {
-                    if (tpos.find(f) != tpos.end()) cur_m = 0;
-                    else if (++cur_m > max_m) max_m = cur_m;
-                }
-            }
-            max_miss_run = max_m;
-            return (ns >= 5 && cq >= 80);
-        };
-        const int dup_tol = std::max(1, D - 1);
-        vector<pair<uint32_t, int>> qkm;
-        std::unordered_map<uint32_t, int> votes;
-        for (auto& cand : r) {
-            const int ql = (int)cand.seq.size();
-            const int c_sup = cand.n_own + cand.n_abs;
-            extract_km(cand.seq, qkm, 1);
-            votes.clear();
-            for (auto& kv : qkm) {
-                auto it = idx.find(kv.first);
-                if (it == idx.end()) continue;
-                for (uint32_t tag : it->second) ++votes[tag];
-            }
-            vector<pair<int, uint32_t>> cands;
-            cands.reserve(votes.size());
-            for (auto& kv : votes) if (kv.second >= 4) cands.push_back({kv.second, kv.first});
-            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
-            });
-            if (cands.size() > 16) cands.resize(16);
-            bool drop = false;
-            struct Arm { int qlo, qhi, p_sup; uint32_t kid; };
-            vector<Arm> arms;
-            for (auto& vc : cands) {
-                uint32_t kid = vc.second >> 1;
-                bool rev = (vc.second & 1u) != 0;
-                const Iso& par = kept[kid];
-                const int pl = (int)par.seq.size();
-                const int p_sup = par.n_own + par.n_abs;
-                string tseq = rev ? revcomp(par.seq) : par.seq;
-                int qlo = 0, qhi = 0, tlo = 0, thi = 0, qcov = 0, mb = 0, idiff = 0, max_miss = 0;
-                if (!chain_contigs(cand.seq, tseq, qlo, qhi, tlo, thi, qcov, mb, idiff, max_miss)) continue;
-                // Require contiguous ungapped match with no swapped-exon bubble before collapsing!
-                const int qspan = std::max(1, qhi - qlo);
-                const bool ungapped = (idiff <= dup_tol && mb * 100 >= qspan * 70 && max_miss < std::max(35, D + 15));
-                // (a) Cross-locus near-identical duplicate collapse (length diff < D, ungapped >= 85% span)
-                if (ungapped && std::abs(ql - pl) <= dup_tol && qcov * 100 >= ql * 85 && (thi - tlo) * 100 >= pl * 85) {
-                    kept[kid].n_abs += c_sup;
-                    kept[kid].vt += rev ? -cand.vt : cand.vt;
-                    kept[kid].vo += rev ? -cand.vo : cand.vo;
-                    drop = true;
-                    break;
-                }
-                // Collect disjoint cross-gene arm alignments for low-frequency residual chimeric-contig detection
-                // (< 10% of each parent gene preserves biological tandem repeats like UBB/UBC and convergent 3'-UTR readthroughs).
-                if (ql >= 350 && qcov >= 120 && qcov * 100 < ql * 82 && p_sup >= 10 * c_sup) {
-                    arms.push_back({qlo, qhi, p_sup, kid});
-                }
-            }
-            if (!drop && arms.size() >= 2) {
-                for (size_t a = 0; a < arms.size() && !drop; ++a) {
-                    for (size_t b = a + 1; b < arms.size(); ++b) {
-                        if (arms[a].kid == arms[b].kid) continue;
-                        const Arm* L_arm = &arms[a];
-                        const Arm* R_arm = &arms[b];
-                        if (L_arm->qlo > R_arm->qlo) std::swap(L_arm, R_arm);
-                        int ov = L_arm->qhi - R_arm->qlo;
-                        int span_l = L_arm->qhi - L_arm->qlo;
-                        int span_r = R_arm->qhi - R_arm->qlo;
-                        int tot_cov = std::max(0, span_l + span_r - std::max(0, ov));
-                        if (ov <= 200 && L_arm->qlo <= 150 && (ql - R_arm->qhi) <= 150 && tot_cov * 100 >= ql * 75) {
-                            drop = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!drop) {
-                uint32_t kid = (uint32_t)kept.size();
-                index_kept(kid, cand.seq);
-                kept.push_back(std::move(cand));
-            }
-        }
-        // Pass 2 (length descending over surviving non-chimeric contigs): absorb ungapped contained fragments
-        // into longer parents (preserving sharp-end alt-TSS >= 0.25x parent and sharp interior promoters).
-        if (kept.size() > 1) {
-            std::stable_sort(kept.begin(), kept.end(), [](const Iso& a, const Iso& b) {
-                if (a.seq.size() != b.seq.size()) return a.seq.size() > b.seq.size();
-                int sa = a.n_own + a.n_abs, sb = b.n_own + b.n_abs;
-                if (sa != sb) return sa > sb;
-                return a.seq < b.seq;
-            });
-            idx.clear();
-            vector<Iso> kept2;
-            kept2.reserve(kept.size());
-            auto index_kept2 = [&](uint32_t kid, const string& s) {
-                vector<pair<uint32_t, int>> km;
-                extract_km(s, km);
-                std::unordered_set<uint32_t> seen;
-                seen.reserve(km.size() * 2 + 8);
-                for (auto& kv : km)
-                    if (seen.insert(kv.first).second) idx[kv.first].push_back(kid << 1);
-                if (!cf.stranded) {
-                    string rc = revcomp(s);
-                    extract_km(rc, km);
-                    seen.clear();
-                    for (auto& kv : km)
-                        if (seen.insert(kv.first).second) idx[kv.first].push_back((kid << 1) | 1u);
-                }
-            };
-            for (auto& cand : kept) {
-                const int ql = (int)cand.seq.size();
-                const int c_sup = cand.n_own + cand.n_abs;
-                extract_km(cand.seq, qkm, 1);
-                votes.clear();
-                for (auto& kv : qkm) {
-                    auto it = idx.find(kv.first);
-                    if (it == idx.end()) continue;
-                    for (uint32_t tag : it->second) ++votes[tag];
-                }
-                vector<pair<int, uint32_t>> cands;
-                cands.reserve(votes.size());
-                for (auto& kv : votes) if (kv.second >= 4) cands.push_back({kv.second, kv.first});
-                std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
-                    if (a.first != b.first) return a.first > b.first;
-                    return a.second < b.second;
-                });
-                if (cands.size() > 16) cands.resize(16);
-                bool drop = false;
-                for (auto& vc : cands) {
-                    uint32_t kid = vc.second >> 1;
-                    bool rev = (vc.second & 1u) != 0;
-                    const Iso& par = kept2[kid];
-                    const int pl = (int)par.seq.size();
-                    const int p_sup = par.n_own + par.n_abs;
-                    if (pl <= ql + dup_tol) continue;
-                    string tseq = rev ? revcomp(par.seq) : par.seq;
-                    int qlo = 0, qhi = 0, tlo = 0, thi = 0, qcov = 0, mb = 0, idiff = 0, max_miss = 0;
-                    if (!chain_contigs(cand.seq, tseq, qlo, qhi, tlo, thi, qcov, mb, idiff, max_miss)) continue;
-                    const int qspan = std::max(1, qhi - qlo);
-                    const bool ungapped = (idiff <= dup_tol && mb * 100 >= qspan * 70 && max_miss < std::max(35, D + 15));
-                    if (ungapped && qcov * 100 >= ql * 85 && qlo <= 100 && (ql - qhi) <= 100) {
-                        bool shares_end = (tlo <= 120 || (pl - thi) <= 120);
-                        bool is_sharp_iso = (cand.sharp_5p && cand.sharp_3p);
-                        if ((shares_end && (!is_sharp_iso || c_sup * 4 < p_sup)) ||
-                            (!is_sharp_iso && c_sup * 4 < p_sup)) {
-                            kept2[kid].n_abs += c_sup;
-                            kept2[kid].vt += rev ? -cand.vt : cand.vt;
-                            kept2[kid].vo += rev ? -cand.vo : cand.vo;
-                            drop = true;
-                            break;
-                        }
-                    }
-                }
-                if (!drop) {
-                    uint32_t kid = (uint32_t)kept2.size();
-                    index_kept2(kid, cand.seq);
-                    kept2.push_back(std::move(cand));
-                }
-            }
-            kept.swap(kept2);
-        }
-        r.swap(kept);
-    }
+    vector<LState>().swap(S);
+    vector<Locus>().swap(L);
+    vector<vector<Iso>>().swap(O);
+    vector<Read>().swap(R);
+    consolidate(r, cf, D);
     if (cf.verbose) fprintf(stderr, "[layout] done %.1fs\n", tm.s());
     return r;
 }

@@ -127,7 +127,7 @@ static inline void lr_extract_minimizers(const std::string& s, int k, int w, std
     int valid = 0;
     const int n = static_cast<int>(s.size());
 
-    struct KM { uint64_t h; uint32_t pos; uint8_t is_rc; };
+    struct KM { uint64_t h, word; uint32_t pos; uint8_t is_rc; };
     std::vector<KM> ring(w);
     int r_head = 0, r_cnt = 0;
     uint32_t last_emitted = UINT32_MAX;
@@ -156,7 +156,7 @@ static inline void lr_extract_minimizers(const std::string& s, int k, int w, std
         uint64_t h = lr_splitmix64(can);
         uint32_t pos = static_cast<uint32_t>(i - k + 1);
 
-        ring[r_head] = {h, pos, is_r};
+        ring[r_head] = {h, can, pos, is_r};
         r_head = (r_head + 1) % w;
         if (r_cnt < w) ++r_cnt;
         if (r_cnt == w) {
@@ -166,7 +166,9 @@ static inline void lr_extract_minimizers(const std::string& s, int k, int w, std
                     best = j;
             }
             if (ring[best].pos != last_emitted) {
-                out.push_back({ring[best].h, ring[best].pos, ring[best].is_rc});
+                // splitmix64 is a permutation: retain the exact word for
+                // equality tests; the hashed order still selects the minimizer.
+                out.push_back({ring[best].word, ring[best].pos, ring[best].is_rc});
                 last_emitted = ring[best].pos;
             }
         }
@@ -310,19 +312,36 @@ static inline double lr_estimate_depth_free_error(
     }
     std::sort(seqs.begin(), seqs.end());
     std::vector<std::vector<LRMinHit>> mins(ns);
+#pragma omp parallel for schedule(dynamic, 16)
     for (size_t i = 0; i < ns; ++i) {
         lr_extract_minimizers(seqs[i], K_PROBE, W_PROBE, mins[i]);
     }
 
-    std::unordered_map<uint64_t, std::vector<uint32_t>> inv;
-    inv.reserve(ns * 16);
+    // Only sampled query words can address an inverted list. Assign those
+    // words dense IDs, then fill their lists using *every* target minimizer,
+    // in read order. The last posting is sufficient to suppress duplicates.
+    struct Posting {
+        std::array<uint32_t, 32> read;
+        size_t n = 0;
+    };
+    std::vector<uint32_t> slot(size_t(1) << (2 * K_PROBE), 0);
+    uint32_t end = 1;
+    auto stride = [](size_t n) { return std::max<size_t>(1, n / 48); };
+    for (auto& row : mins) {
+        if (row.size() < 5) continue;
+        for (size_t x = 0; x < row.size(); x += stride(row.size())) {
+            auto& id = slot[row[x].h];
+            if (!id) id = end++;
+        }
+    }
+    std::vector<Posting> inv(end);
     for (size_t i = 0; i < ns; ++i) {
-        std::unordered_set<uint64_t> seen;
         for (const auto& mh : mins[i]) {
-            if (seen.insert(mh.h).second) {
-                auto& v = inv[mh.h];
-                if (v.size() < 32) v.push_back(static_cast<uint32_t>(i));
-            }
+            uint32_t id = slot[mh.h];
+            if (!id) continue;
+            Posting& p = inv[id];
+            if (p.n < p.read.size() && (!p.n || p.read[p.n - 1] != i))
+                p.read[p.n++] = static_cast<uint32_t>(i);
         }
     }
 
@@ -333,11 +352,10 @@ static inline double lr_estimate_depth_free_error(
     for (size_t i = 0; i < ns && out_n_pairs < 96; ++i) {
         if (mins[i].size() < 5) continue;
         hits.clear();
-        size_t step = std::max<size_t>(1, mins[i].size() / 48);
+        size_t step = stride(mins[i].size());
         for (size_t k_i = 0; k_i < mins[i].size(); k_i += step) {
-            auto it = inv.find(mins[i][k_i].h);
-            if (it == inv.end()) continue;
-            for (uint32_t j : it->second) if (j > i) ++hits[j];
+            const Posting& p = inv[slot[mins[i][k_i].h]];
+            for (size_t z = 0; z < p.n; ++z) if (p.read[z] > i) ++hits[p.read[z]];
         }
         uint32_t best_j = UINT32_MAX, best_h = 4;
         std::vector<uint32_t> topo_js;
@@ -427,9 +445,40 @@ struct LRDeNovoIsoform {
     int64_t n_reads = 0;
 };
 
+static inline int denovo_threads(int req) {
+    if (req > 0) return req;
+    int nt = 1;
+#ifdef _OPENMP
+    nt = std::max(1, omp_get_max_threads());
+#endif
+    const char* env_omp = std::getenv("OMP_NUM_THREADS");
+    if (!env_omp || !*env_omp) {
+        int q_cpus = 0;
+        if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
+            char tok[64]; long long per = 0;
+            if (std::fscanf(f, "%63s %lld", tok, &per) == 2 && std::strcmp(tok, "max") != 0 && per > 0) {
+                long long q = std::atoll(tok);
+                if (q > 0) q_cpus = std::max(1, static_cast<int>(q / per));
+            }
+            std::fclose(f);
+        } else if (FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
+            long long q = -1, per = 0;
+            if (std::fscanf(fq, "%lld", &q) == 1 && q > 0) {
+                if (FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
+                    if (std::fscanf(fp, "%lld", &per) == 1 && per > 0)
+                        q_cpus = std::max(1, static_cast<int>(q / per));
+                    std::fclose(fp);
+                }
+            }
+            std::fclose(fq);
+        }
+        if (q_cpus > 0) nt = std::min(nt, q_cpus);
+    }
+    return std::max(1, nt);
+}
+
 static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
-    std::vector<std::string>&& raw_reads,
-    std::vector<std::string>&& raw_quals,
+    std::vector<wl::Read>&& R,
     int n_threads,
     int stranded_mode,
     int& out_km_used,
@@ -437,65 +486,9 @@ static inline std::vector<LRDeNovoIsoform> run_denovo_longread_core(
 ) {
     out_n_loci = 0;
     out_km_used = 15;
-    const size_t N = raw_reads.size();
-    if (N < 2) return {};
-
-    auto resolve_lr_threads = [](int req) -> int {
-        if (req > 0) return req;
-        int nt = 1;
-#ifdef _OPENMP
-        nt = std::max(1, omp_get_max_threads());
-#endif
-        const char* env_omp = std::getenv("OMP_NUM_THREADS");
-        if (!env_omp || !*env_omp) {
-            int q_cpus = 0;
-            if (FILE* f = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
-                char tok[64]; long long per = 0;
-                if (std::fscanf(f, "%63s %lld", tok, &per) == 2 && std::strcmp(tok, "max") != 0 && per > 0) {
-                    long long q = std::atoll(tok);
-                    if (q > 0) q_cpus = std::max(1, static_cast<int>(q / per));
-                }
-                std::fclose(f);
-            } else if (FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
-                long long q = -1, per = 0;
-                if (std::fscanf(fq, "%lld", &q) == 1 && q > 0) {
-                    if (FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
-                        if (std::fscanf(fp, "%lld", &per) == 1 && per > 0)
-                            q_cpus = std::max(1, static_cast<int>(q / per));
-                        std::fclose(fp);
-                    }
-                }
-                std::fclose(fq);
-            }
-            if (q_cpus > 0) nt = std::min(nt, q_cpus);
-        }
-        return std::max(1, nt);
-    };
-    const int eff_threads = resolve_lr_threads(n_threads);
     const bool is_unstranded = (stranded_mode == 0 || stranded_mode == 3);
-    std::vector<wl::Read> R(N);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 64) num_threads(eff_threads)
-#endif
-    for (size_t i = 0; i < N; ++i) {
-        std::string s = std::move(raw_reads[i]);
-        std::string q = (i < raw_quals.size() && raw_quals[i].size() == s.size()) ? std::move(raw_quals[i]) : std::string();
-        std::string* qp = q.empty() ? nullptr : &q;
-        if (!is_unstranded && stranded_mode == 2) {
-            s = lr_revcomp(s);
-            if (qp) std::reverse(qp->begin(), qp->end());
-        }
-        s = lr_norm_dna(s);
-        R[i].s = std::move(s);
-        R[i].q = std::move(q);
-        R[i].flip = 0;
-        R[i].tail = 0;
-    }
-    std::vector<std::string>().swap(raw_reads);
-    std::vector<std::string>().swap(raw_quals);
-
     wl::Cfg cf;
-    cf.threads = eff_threads;
+    cf.threads = n_threads;
     cf.verbose = 0;
     cf.chim = 1;
     cf.stranded = !is_unstranded;
