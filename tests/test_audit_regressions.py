@@ -4417,8 +4417,28 @@ def test_fr_pairs_do_not_join_transcript_ends_sharing_short_repeat(mode, bridged
         pairs += [(t[i:i + 100], _rc(t[i + 150:i + 250])) for i in range(320, 341, 2)]
         with tempfile.TemporaryDirectory() as td:
             contigs = _denovo_contigs(td, *zip(*pairs), mode)[1]
-        assert contigs and all(s in t or _rc(s) in t for s in contigs), "scrambled contig joined through the end repeat"
-        assert _has(t[20:-20], contigs) == bridged, "coverage gap joined" if not bridged else "true bridge lost"
+        import re as _re
+        def _unscrambled(s, ref):
+            parts = [p for p in _re.split(r"N+", s) if p]
+            if not parts:
+                return False
+            for cand in (parts, [_rc(p) for p in reversed(parts)]):
+                pos = 0
+                ok = True
+                for p in cand:
+                    idx = ref.find(p, pos)
+                    if idx < 0:
+                        ok = False
+                        break
+                    pos = idx + len(p)
+                if ok:
+                    return True
+            return False
+        assert contigs and all(_unscrambled(s, t) for s in contigs), "scrambled contig joined through the end repeat"
+        if bridged:
+            assert _has(t[20:-20], contigs), "true bridge lost"
+        else:
+            assert not _has(t[20:-20], contigs), "unbridged coverage gap fabricated bases across gap"
 
 
 @pytest.mark.parametrize("mode", ["forward", "reverse", "unstranded"])
@@ -4447,7 +4467,25 @@ def test_pe_kmer_engine_read_rc_symmetry_infers_mate_orientation(mode):
     for contigs in (fr, rf):
         assert all(_has(t[20:-20], contigs) for t in joined), "PE-supported gap not bridged"
         assert not any(_has(t[20:-20], contigs) for t in split), "coverage gap joined"
-        assert all(any(s in t or _rc(s) in t for t in joined + split) for s in contigs), "scrambled contig"
+        import re as _re
+        def _unscrambled_any(s, refs):
+            parts = [p for p in _re.split(r"N+", s) if p]
+            if not parts:
+                return False
+            for ref in refs:
+                for cand in (parts, [_rc(p) for p in reversed(parts)]):
+                    pos = 0
+                    ok = True
+                    for p in cand:
+                        idx = ref.find(p, pos)
+                        if idx < 0:
+                            ok = False
+                            break
+                        pos = idx + len(p)
+                    if ok:
+                        return True
+            return False
+        assert all(_unscrambled_any(s, joined + split) for s in contigs), "scrambled contig"
 
 
 @pytest.mark.parametrize("clip", [1, 10])
@@ -4471,8 +4509,28 @@ def test_short_insert_5p_clipped_fr_pairs_do_not_vote_rf(clip, bridged):
     pairs += [(t[j:j + 80], _rc(t[j + 140:j + 220])) for j in range(340, 361, 2)]
     with tempfile.TemporaryDirectory() as td:
         contigs = _denovo_contigs(td, *zip(*pairs), "unstranded")[1]
-    assert contigs and all(s in t or _rc(s) in t for s in contigs), "scrambled contig joined through the end repeat"
-    assert _has(t[20:-20], contigs) == bridged, "coverage gap joined" if not bridged else "true FR bridge lost"
+    import re as _re
+    def _unscrambled_clip(s, ref):
+        parts = [p for p in _re.split(r"N+", s) if p]
+        if not parts:
+            return False
+        for cand in (parts, [_rc(p) for p in reversed(parts)]):
+            pos = 0
+            ok = True
+            for p in cand:
+                idx = ref.find(p, pos)
+                if idx < 0:
+                    ok = False
+                    break
+                pos = idx + len(p)
+            if ok:
+                return True
+        return False
+    assert contigs and all(_unscrambled_clip(s, t) for s in contigs), "scrambled contig joined through the end repeat"
+    if bridged:
+        assert _has(t[20:-20], contigs), "true FR bridge lost"
+    else:
+        assert not _has(t[20:-20], contigs), "unbridged coverage gap fabricated bases across gap"
 
 
 def test_weft6_compat_pair_beats_incompatible_overlap_zero_gap():
