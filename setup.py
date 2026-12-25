@@ -19,7 +19,13 @@ ext_modules = [
     Extension(
         name="weft._weft_core",
         sources=["src/weft/csrc/weft_core.cpp"],
-        depends=["src/weft/csrc/weft_bam_ref.hpp", "src/weft/csrc/weft_denovo_lr.hpp"],
+        depends=[
+            "src/weft/csrc/weft_bam_ref.hpp",
+            "src/weft/csrc/weft_denovo_lr.hpp",
+            "src/weft/csrc/weft_lr_aligner.hpp",
+            "src/weft/csrc/weft_lr_consensus.hpp",
+            "src/weft/csrc/weft_lr_layout.hpp",
+        ],
         libraries=["z"],
         language="c++",
         extra_compile_args=extra_compile_args,

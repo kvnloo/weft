@@ -2283,7 +2283,8 @@ public:
         }
     }
 
-    size_t read_chunk(std::vector<std::string>& out, size_t max_n) {
+    size_t read_chunk(std::vector<std::string>& out, size_t max_n, std::vector<std::string>* out_qual = nullptr) {
+        if (out_qual) out_qual->clear();
         out.clear();
         if (eof_flag || !fp) return 0;
         std::string line, seq, plus, qual;
@@ -2310,7 +2311,13 @@ public:
                         }
                     }
                 }
-                if (!seq.empty()) out.push_back(std::move(seq));
+                if (!seq.empty()) {
+                    if (out_qual) {
+                        if (qual.size() == seq.size()) out_qual->push_back(std::move(qual));
+                        else out_qual->emplace_back();
+                    }
+                    out.push_back(std::move(seq));
+                }
             }
         } else if (is_fasta) {
             while (out.size() < max_n) {
@@ -2322,7 +2329,10 @@ public:
                     seq.append(line);
                 }
                 if (!got_next) { pending_hdr.clear(); eof_flag = true; }
-                if (!seq.empty()) out.push_back(std::move(seq));
+                if (!seq.empty()) {
+                    if (out_qual) out_qual->emplace_back();
+                    out.push_back(std::move(seq));
+                }
             }
         }
         return out.size();
@@ -2626,26 +2636,48 @@ static DeNovoStats run_denovo_pipeline(
     double d_raw = std::max(1000.0, hll_raw.estimate());
     double g_solid = std::max(2000.0, static_cast<double>(sub_solid_distinct) * 64.0);
 
-    // Single depth-free, length-step-free dispatch law for single-end reads:
-    // Estimate true per-base sequencing error directly from pairwise banded edit distance on the Pass-0 reservoir
-    // (invariant to library depth from 5x to 10,000x and free of any hard read-length step).
-    // Above eps > 0.015 ((1 - eps)^25 < 0.69 exact 25-mer survival), dispatch to the error-tolerant minimizer + banded-NW engine.
+    // Long-read layout engine dispatch for single-end reads (median length >= 250 bp):
+    // Estimate pairwise banded edit rate on the Pass-0 reservoir and route single-end reads with >= 3
+    // overlapping pairs and either (med_len >= 250 && (eps_df > 0.001 || med_len >= 600)) or eps_df > 0.015 to the
+    // self-calibrating open-syncmer layout + consensus engine.
     if (!is_paired && seq_res.size() >= 4) {
         int n_probe_pairs = 0;
         bool allow_rc_p0 = (stranded_mode == 0 || stranded_mode == 3);
         double eps_df = lr_estimate_depth_free_error(seq_res, allow_rc_p0, n_probe_pairs);
         seq_res.clear();
         seq_res.shrink_to_fit();
-        if (n_probe_pairs >= 3 && eps_df > 0.015) {
-            std::vector<std::string> lr_reads;
+        if (n_probe_pairs >= 3 && ((med_len >= 250 && (eps_df > 0.001 || med_len >= 600)) || eps_df > 0.015)) {
+            std::vector<std::string> lr_reads, lr_quals;
             lr_reads.reserve(static_cast<size_t>(n_reads_total));
-            int rc_lr = stream_all_chunks([&](const std::vector<std::string>& c1, const std::vector<std::string>&) {
-                for (const auto& s : c1) lr_reads.push_back(s);
-            });
+            lr_quals.reserve(static_cast<size_t>(n_reads_total));
+            int rc_lr = 0;
+            {
+                std::vector<std::string> c1, q1;
+                c1.reserve(kChunkReads);
+                q1.reserve(kChunkReads);
+                for (size_t fi = 0; fi < r1_files.size(); ++fi) {
+                    StreamingSeqReader sr1;
+                    if (!sr1.open(r1_files[fi])) { rc_lr = -2; break; }
+                    while (true) {
+                        size_t n1 = sr1.read_chunk(c1, kChunkReads, &q1);
+                        if (n1 == 0) break;
+                        if (stranded_mode == 2) {
+                            for (size_t i = 0; i < n1; ++i) {
+                                c1[i] = revcomp_str(c1[i]);
+                                if (!q1[i].empty()) std::reverse(q1[i].begin(), q1[i].end());
+                            }
+                        }
+                        for (size_t i = 0; i < n1; ++i) {
+                            lr_reads.push_back(std::move(c1[i]));
+                            lr_quals.push_back(std::move(q1[i]));
+                        }
+                    }
+                }
+            }
             if (rc_lr != 0) { stats.status = rc_lr; return stats; }
             int km_u = 12, nl_u = 0;
             int lr_sm = (stranded_mode == 2) ? 1 : stranded_mode;
-            auto lr_isos = run_denovo_longread_core(std::move(lr_reads), n_threads, lr_sm, eps_df, km_u, nl_u);
+            auto lr_isos = run_denovo_longread_core(std::move(lr_reads), std::move(lr_quals), n_threads, lr_sm, km_u, nl_u);
             std::ofstream fout(out_fasta_path);
             if (!fout) { stats.status = -3; return stats; }
             for (const auto& x : lr_isos) {
