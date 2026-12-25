@@ -37,6 +37,8 @@
 
 #include "weft_denovo_lr.hpp"
 
+#include "weft_denovo_pe.hpp"
+
 namespace weft {
 
 struct FragLenBin {
@@ -2503,6 +2505,16 @@ static DeNovoStats run_denovo_pipeline(
     if (r1_files.empty()) { stats.status = -2; return stats; }
     bool is_paired = !r2_files.empty();
     if (is_paired && r1_files.size() != r2_files.size()) { stats.status = -3; return stats; }
+    if (is_paired) {
+        wpe::PeRunStats pst = wpe::run_denovo_pe(r1_files, r2_files, out_fasta_path, n_threads, stranded_mode);
+        stats.status = pst.status;
+        stats.k_used = pst.k_used;
+        stats.eps_hat = pst.eps_hat;
+        stats.n_unitigs = static_cast<int>(pst.n_unitigs);
+        stats.n_loci = static_cast<int>(pst.n_loci);
+        stats.n_transcripts = static_cast<int>(pst.n_transcripts);
+        return stats;
+    }
 
     constexpr size_t kChunkReads = 65536;
     auto stream_all_chunks = [&](auto&& fn_chunk) -> int {

@@ -76,6 +76,10 @@ def assemble_denovo(
         raise FileNotFoundError("Failed to open one or more input FASTQ/FASTA files.")
     if rc == -3:
         raise ValueError("Paired-end R1 and R2 files contain different numbers of reads.")
+    if rc == -4:
+        raise ValueError("Malformed or truncated FASTQ/FASTA input (or corrupted gzip stream).")
+    if rc == -6:
+        raise OSError("Disk full or write error during assembly (check TMPDIR and output disk space).")
     if rc != 0:
         raise RuntimeError(f"weft_denovo_assemble_c failed with status {rc}")
 
